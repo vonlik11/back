@@ -1,0 +1,28 @@
+[Unit]
+Description=Mark AI marketing assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mark
+Group=mark
+WorkingDirectory=/opt/mark
+EnvironmentFile=/etc/mark/mark.env
+Environment=PYTHONUNBUFFERED=1
+Environment=MINIAPP_HOST=127.0.0.1
+Environment=MINIAPP_PORT=3000
+Environment=COOKIE_SECURE=1
+ExecStart=/opt/mark/.venv/bin/python /opt/mark/main.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/mark
+
+[Install]
+WantedBy=multi-user.target

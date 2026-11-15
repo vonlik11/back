@@ -19,6 +19,45 @@ from user_database import UserDatabase
 
 
 class BotTests(unittest.TestCase):
+    def test_api_key_accepts_default_model(self):
+        flow = {"step": "model", "provider": "routerai", "model": "example/model", "base_url": "https://routerai.ru/api/v1"}
+        with patch.object(bot, "api_setup_requests", {"1": flow}), patch.object(bot, "connect_api_key") as connect:
+            bot.handle_message({"chat": {"id": 1, "type": "private"}, "from": {"id": 1}, "message_id": 42, "text": "sk-" + "x" * 24})
+            connect.assert_called_once_with("1", "sk-" + "x" * 24, 42)
+            self.assertEqual(flow["step"], "key")
+            self.assertEqual(flow["model"], "example/model")
+
+    def test_api_command_restarts_model_step(self):
+        self.workspace()
+        with patch.object(bot, "api_setup_requests", {"1": {"step": "model"}}), patch.object(bot, "start_api_login") as start:
+            self.message(1, "/api")
+            start.assert_called_once_with("1")
+
+    def test_post_command_exits_api_wizard(self):
+        self.workspace()
+        with patch.object(bot, "api_setup_requests", {"1": {"step": "model"}}):
+            self.message(1, "/post")
+            self.assertNotIn("1", bot.api_setup_requests)
+            self.assertNotIn("1", bot.api_key_requests)
+
+    def test_description_prompt_failure_resumes_channel_on_start(self):
+        setup = {"step": "description", "mode": "registration"}
+        bot.state["setup"] = {"1": setup}
+        with patch.object(bot, "send_message", side_effect=bot.TelegramError("network")):
+            with self.assertRaises(bot.TelegramError):
+                bot.setup_step("1", "Производим стекло", setup)
+        self.assertEqual(setup["step"], "channel")
+        self.assertEqual(setup["description"], "Производим стекло")
+        with patch.object(bot, "send_setup_prompt") as prompt:
+            self.message(1, "/start")
+            prompt.assert_called_once_with("1", setup)
+
+    def test_callback_ack_failure_does_not_cancel_action(self):
+        self.workspace()
+        with patch.object(bot, "tg", side_effect=bot.TelegramError("network")), patch.object(bot, "request_account_reset") as reset:
+            bot.handle_callback({"id": "callback", "data": "reset_account", "from": {"id": 1}, "message": {"chat": {"id": 1, "type": "private"}}})
+            reset.assert_called_once_with("1")
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix=".test-", dir=Path(__file__).resolve().parents[1])
         self.addCleanup(self.temp.cleanup)

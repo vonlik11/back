@@ -3,25 +3,35 @@ from __future__ import annotations
 import json
 import hashlib
 import hmac
+import ipaddress
 from functools import wraps
 import os
 import re
 import shutil
 import subprocess
+import shutil
 import sys
+import ssl
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 import urllib.error
 import urllib.request
 import uuid
+from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from ai.prompts import DEFAULT_POST_STYLE, POST_STYLES, build_image_prompt, build_instructions, detect_mode
+import api_credentials
 from image_provider import ImageError, configured as images_configured, generate_image
 from web_images import WebImageError, search_images, download_image
 from user_database import UserDatabase
+from ai.progress import report
+from ai.web_research import format_research, search_web
+import routerai_client
 
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ROOT / "state.json"
@@ -57,18 +67,30 @@ BOT_ID = None
 chatgpt_logins = {}
 chatgpt_logins_lock = threading.Lock()
 api_key_requests = set()
+api_setup_requests = {}
 reset_requests = {}
 publish_jobs = {}
 bot_state_lock = threading.RLock()
 MINIAPP_URL = os.getenv("MINIAPP_URL", "").strip()
 MINIAPP_PORT = os.getenv("MINIAPP_PORT", "3000").strip()
 BOT_USERNAME = ""
+research_sources = {}
+research_sources_lock = threading.Lock()
 
+
+operation_locks = {}
+operation_locks_guard = threading.Lock()
+
+def workspace_lock(chat_id):
+    with operation_locks_guard:
+        return operation_locks.setdefault(str(chat_id), threading.RLock())
 
 def with_bot_state(function):
     @wraps(function)
     def locked(*args, **kwargs):
-        with bot_state_lock:
+        event = args[0] if args and isinstance(args[0], dict) else {}
+        user_id = (event.get("from") or {}).get("id", "scheduler")
+        with workspace_lock(user_id):
             return function(*args, **kwargs)
     return locked
 
@@ -138,21 +160,32 @@ def recover_pending_state():
         return
 
 
-def recover_abandoned_publications():
-    changed = False
-    for draft in state.get("drafts", {}).values():
-        if draft.get("status") == "publishing":
-            draft["status"] = "publication_unknown"
-            draft["publish_error"] = "Бот перезапустился во время отправки. Проверьте канал: сообщение могло успеть появиться."
-            changed = True
-    if changed:
-        write_json(STATE_FILE, state)
-
-
 def retire_drafts(chat_id: str):
     for draft in state["drafts"].values():
         if draft["chat_id"] == chat_id and draft["status"] == "pending":
             draft["status"] = "superseded"
+
+
+def ensure_workspace(chat_id: str):
+    """Restore accounts whose workspace was removed by an older migration."""
+    chat_id = str(chat_id)
+    with bot_state_lock:
+        if chat_id in workspaces:
+            workspaces[chat_id].setdefault("profile", {})
+            return workspaces[chat_id]
+        account = user_database.get(chat_id)
+        if not account:
+            raise SetupError("Аккаунт не найден. Войдите в Mark заново.")
+        workspace = {
+            "profile": {"name": account["company_name"], "description": account["company_description"]},
+            "channel": account["channel_id"], "channel_label": account["channel_label"],
+            "registration": {"email": account["email"], "display_name": account["display_name"],
+                "telegram_username": account["telegram_username"], "registered_at": account["registered_at"],
+                "web_account": len(chat_id) >= 15},
+        }
+        workspaces[chat_id] = workspace
+        write_json(STATE_FILE, state)
+        return workspace
 
 
 def usable_profile(profile) -> bool:
@@ -165,7 +198,7 @@ def usable_profile(profile) -> bool:
 
 def migrate_profiles():
     for chat_id, workspace in list(workspaces.items()):
-        if not usable_profile(workspace.get("profile")):
+        if not usable_profile(workspace.get("profile")) and not workspace.get("registration"):
             del workspaces[chat_id]
             state["chats"].pop(chat_id, None)
             retire_drafts(chat_id)
@@ -215,12 +248,22 @@ def http_json(url: str, payload: dict | None = None, headers: dict | None = None
         raise TelegramError(f"HTTP {exc.code}: {body[:500]}", exc.code) from exc
     except urllib.error.URLError as exc:
         raise TelegramError(str(exc.reason)) from exc
+    except (ssl.SSLError, TimeoutError, ConnectionError) as exc:
+        raise TelegramError("Соединение с Telegram прервано. Повторите действие или отправьте /start для продолжения регистрации.") from exc
 
 
 def tg(method: str, payload: dict | None = None):
     if not BOT_TOKEN:
         raise TelegramError("В .env не задан TELEGRAM_BOT_TOKEN")
-    result = http_json(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", payload, {"Content-Type": "application/json"}, timeout=35)
+    attempts = 3 if method in {"getUpdates", "getMe", "getWebhookInfo", "getChat", "getChatMember", "getChatMemberCount"} else 1
+    for attempt in range(attempts):
+        try:
+            result = http_json(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", payload, {"Content-Type": "application/json"}, timeout=35)
+            break
+        except TelegramError as exc:
+            if exc.code or attempt + 1 == attempts:
+                raise
+            time.sleep(0.5 * (attempt + 1))
     if not result.get("ok"):
         raise TelegramError(result.get("description", "Ошибка Telegram Bot API"), result.get("error_code"))
     return result.get("result")
@@ -251,46 +294,198 @@ def check_connection():
     return active
 
 
+def configure_bot_commands():
+    try:
+        tg("setMyCommands", {"commands": [
+            {"command": "help", "description": "Команды и возможности Mark"},
+            {"command": "post", "description": "Подготовить пост"},
+        ]})
+    except (TelegramError, TimeoutError):
+        print("Не удалось обновить список команд Telegram.")
+
+
 def send_message(chat_id, text: str, markup: dict | None = None):
-    payload = {"chat_id": chat_id, "text": text[:4000], "disable_web_page_preview": True}
-    if markup:
-        payload["reply_markup"] = markup
-    return tg("sendMessage", payload)
+    result = None
+    # Telegram counts UTF-16 units. Keep long analyses and brainstorming intact.
+    chunks, chunk, size = [], [], 0
+    for char in text:
+        units = 2 if ord(char) > 0xffff else 1
+        if size + units > 3900:
+            chunks.append("".join(chunk))
+            chunk, size = [], 0
+        chunk.append(char)
+        size += units
+    chunks.append("".join(chunk))
+    for index, part in enumerate(chunks):
+        payload = {"chat_id": chat_id, "text": part, "disable_web_page_preview": True}
+        if markup and index == len(chunks) - 1:
+            payload["reply_markup"] = markup
+        result = tg("sendMessage", payload)
+    return result
 
 
 def chatgpt_connected(chat_id: str) -> bool:
-    return (ROOT / ".auth" / "telegram" / chat_id / "chatgpt.enc").is_file()
+    return (
+        (ROOT / ".auth" / "telegram" / str(chat_id) / "chatgpt.enc").is_file()
+
+    )
 
 
 def ai_provider(chat_id: str) -> str | None:
-    directory = ROOT / ".auth" / "telegram" / chat_id
+    selected_path = ROOT / ".auth" / "telegram" / str(chat_id) / "provider"
     try:
-        selected = (directory / "provider").read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        selected = "chatgpt"
-    if selected == "api" and (directory / "api-key.enc").is_file():
-        return "api"
+        selected = selected_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        selected = ""
+    config = api_credentials.provider_config(chat_id)
     if selected == "chatgpt" and chatgpt_connected(chat_id):
         return "chatgpt"
-    return None
+    if selected == "api" and config and api_credentials.has_api_key(chat_id):
+        return config.get("provider", "openai")
+    if config and api_credentials.has_api_key(chat_id):
+        return config.get("provider", "openai")
+    if chatgpt_connected(chat_id):
+        return "chatgpt"
+    return "routerai" if routerai_client.configured() else None
 
 
 def account_buttons():
     rows = [
-        [{"text": "Подключить OpenAI API", "callback_data": "connect_api"}],
-        [{"text": "Сбросить аккаунт", "callback_data": "reset_account"}],
+        [{"text": "Войти через ChatGPT", "callback_data": "connect_chatgpt"}],
+        [{"text": "Подключить API-провайдера", "callback_data": "connect_api"}],
     ]
     if MINIAPP_URL.startswith("https://"):
-        rows.insert(0, [{"text": "Открыть Маркетолог°", "web_app": {"url": MINIAPP_URL}}])
+        rows.insert(0, [{"text": "Открыть Mark", "web_app": {"url": MINIAPP_URL}}])
     return rows
 
 
+def profile_buttons():
+    return account_buttons() + [[{"text": "Сбросить аккаунт", "callback_data": "reset_account"}]]
+
+
 def prompt_chatgpt(chat_id: str, prefix: str = ""):
-    markup = {"inline_keyboard": [
-        [{"text": "Подключить ChatGPT", "callback_data": "connect_chatgpt"}],
-        *account_buttons(),
-    ]}
-    send_message(chat_id, prefix + "Выберите, как подключить генерацию постов. Вход в ChatGPT проходит в браузере на компьютере с ботом. Ключ OpenAI API можно подключить с телефона.", markup)
+    personal_provider = api_credentials.has_api_key(chat_id) or chatgpt_connected(chat_id)
+    message = ("Mark готов: напишите задачу, данные для анализа или тему поста. Память компании общая с сайтом для вашего аккаунта."
+               if personal_provider else ("Mark уже работает на общем провайдере. При желании выберите свой ChatGPT или API-провайдер (OpenAI, RouterAI и совместимые сервисы)."
+                                          if routerai_client.configured() else "Выберите, чем подключить генерацию: ChatGPT или API-провайдер (OpenAI, RouterAI и совместимые сервисы)."))
+    send_message(chat_id, prefix + message, {"inline_keyboard": account_buttons()})
+
+
+def main_menu_message(chat_id: str, prefix: str = ""):
+    provider = ai_provider(chat_id)
+    status = f"Генерация подключена: {provider}." if provider else "Генерация не подключена: используйте /chatgpt или /api."
+    send_message(chat_id, prefix + f"Mark готов. {status}\n\n/post тема — выбрать стиль, подготовить пост и отправить черновик на согласование.\n/help — все команды и возможности.")
+
+
+def post_style_key(value: str) -> str | None:
+    value = value.strip().casefold().replace("ё", "е")
+    aliases = {
+        "official": "official", "официальный": "official", "официально": "official",
+        "social": "social", "веселый": "social", "весело": "social", "для соцсетей": "social", "веселый для соцсетей": "social",
+        "warm": "warm", "теплый": "warm", "командный": "warm", "теплый командный": "warm",
+        "news": "news", "новостной": "news", "информационный": "news", "новостной и информативный": "news",
+        "inspiring": "inspiring", "вдохновляющий": "inspiring", "мотивационный": "inspiring",
+    }
+    return aliases.get(value)
+
+
+def post_style_keyboard(chat_id: str):
+    current = (workspaces.get(str(chat_id)) or {}).get("post_style", DEFAULT_POST_STYLE)
+    rows = [[{
+        "text": ("✅ " if key == current else "") + style["label"],
+        "callback_data": f"post_style_set:{key}",
+    }] for key, style in POST_STYLES.items()]
+    return {"inline_keyboard": rows}
+
+
+def post_style_message(chat_id: str):
+    current = (workspaces.get(str(chat_id)) or {}).get("post_style", DEFAULT_POST_STYLE)
+    return f"Стиль новых постов: {POST_STYLES.get(current, POST_STYLES[DEFAULT_POST_STYLE])['label']}. Выберите стиль:"
+
+
+def post_request_style_keyboard(chat_id: str, request_id: str):
+    current = (workspaces.get(str(chat_id)) or {}).get("post_style", DEFAULT_POST_STYLE)
+    rows = []
+    row = []
+    for key, style in POST_STYLES.items():
+        row.append({
+            "text": ("✅ " if key == current else "") + style["label"],
+            "callback_data": f"post_generate:{request_id}:{key}",
+        })
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    return {"inline_keyboard": rows}
+
+
+def edit_post_request_message(chat_id: str, request: dict, text: str, include_styles: bool):
+    message_id = request.get("message_id")
+    if not message_id:
+        return
+    payload = {"chat_id": chat_id, "message_id": message_id, "text": text}
+    if include_styles:
+        payload["reply_markup"] = post_request_style_keyboard(chat_id, request["id"])
+    else:
+        payload["reply_markup"] = {"inline_keyboard": []}
+    try:
+        tg("editMessageText", payload)
+    except TelegramError:
+        pass
+
+
+def generate_post_after_style(chat_id: str, request_id: str, style: str):
+    requests = state.setdefault("post_style_requests", {})
+    request = requests.get(chat_id)
+    workspace = workspaces.get(chat_id)
+    if not request or request.get("id") != request_id or request.get("processing"):
+        return
+    if style not in POST_STYLES or not workspace or not workspace.get("registration"):
+        return
+    request["processing"] = True
+    workspace["post_style"] = style
+    write_json(STATE_FILE, state)
+    label = POST_STYLES[style]["label"]
+    edit_post_request_message(chat_id, request, f"⏳ Стиль «{label}» выбран. Ищу факты и готовлю пост…", include_styles=False)
+    topic = request["text"]
+    upload = request.get("upload")
+    replacement = state.get("drafts", {}).get(request.get("replace_draft_id"))
+    if replacement and replacement.get("status") != "pending":
+        replacement = None
+    extra = "Пользователь приложил фото для публикации. Используй факты из его текста; не описывай содержимое фото, которое тебе не передано." if upload else ""
+    try:
+        answer = openai_text(chat_id, topic, extra=extra, post=True)
+        prepare_post(chat_id, answer, topic, replaces=replacement, upload=upload, generated_image=not bool(upload))
+        if upload:
+            state.setdefault("uploads", {}).pop(chat_id, None)
+        requests.pop(chat_id, None)
+        write_json(STATE_FILE, state)
+        edit_post_request_message(chat_id, request, f"✅ Готово. Черновик подготовлен в стиле «{label}».", include_styles=False)
+    except (SetupError, ImageError, WebImageError) as exc:
+        request["processing"] = False
+        write_json(STATE_FILE, state)
+        edit_post_request_message(chat_id, request, f"Не получилось подготовить пост: {exc}\nВыберите стиль и попробуйте ещё раз.", include_styles=True)
+    except Exception as exc:
+        print(f"Post generation failed: {type(exc).__name__}")
+        request["processing"] = False
+        write_json(STATE_FILE, state)
+        edit_post_request_message(chat_id, request, "Не получилось подготовить пост. Выберите стиль и попробуйте ещё раз.", include_styles=True)
+
+
+def clear_api_failure_message(chat_id: str):
+    flow = api_setup_requests.get(chat_id)
+    message_id = flow.pop("failure_message_id", None) if flow else None
+    if message_id is not None:
+        delete_private_message(chat_id, message_id)
+
+
+def send_api_failure_message(chat_id: str, message: str):
+    clear_api_failure_message(chat_id)
+    result = send_message(chat_id, message)
+    flow = api_setup_requests.get(chat_id)
+    if flow is not None and result and result.get("message_id") is not None:
+        flow["failure_message_id"] = result["message_id"]
 
 
 def request_account_reset(chat_id: str):
@@ -300,7 +495,7 @@ def request_account_reset(chat_id: str):
         {"text": "Да, сбросить", "callback_data": f"reset_confirm:{token}"},
         {"text": "Отмена", "callback_data": f"reset_cancel:{token}"},
     ]]}
-    send_message(chat_id, "Сброс удалит профиль, черновики, аналитику и сохранённые подключения к ChatGPT и OpenAI API. Уже опубликованные посты останутся в канале. Подтвердите сброс, если хотите зарегистрироваться заново.", markup)
+    send_message(chat_id, "Сброс удалит профиль, память компании, историю, черновики и аналитику. Уже опубликованные посты останутся в канале. Подтвердите сброс, если хотите зарегистрироваться заново.", markup)
 
 
 def reset_account(chat_id: str):
@@ -309,6 +504,9 @@ def reset_account(chat_id: str):
     if not re.fullmatch(r"[1-9][0-9]{0,15}", chat_id) or auth_dir.resolve() != auth_dir or not auth_dir.is_relative_to(ROOT):
         raise SetupError("Не удалось безопасно удалить сохранённое подключение.")
     api_key_requests.discard(chat_id)
+    api_setup_requests.pop(chat_id, None)
+    api_credentials.forget(chat_id)
+    routerai_client.clear_cached_clients()
     with chatgpt_logins_lock:
         process = chatgpt_logins.get(chat_id)
         if process and process.poll() is None:
@@ -324,7 +522,7 @@ def reset_account(chat_id: str):
         write_json(legacy_path, legacy)
     user_database.delete_account(chat_id)
     workspaces.pop(chat_id, None)
-    for section in ("setup", "uploads", "chats"):
+    for section in ("setup", "uploads", "chats", "post_style_requests"):
         state.get(section, {}).pop(chat_id, None)
     drafts = state.get("drafts", {})
     for draft_id, draft in list(drafts.items()):
@@ -340,154 +538,176 @@ def reset_account(chat_id: str):
 
 
 def start_api_login(chat_id: str):
-    with chatgpt_logins_lock:
-        active = chat_id in chatgpt_logins
-    if active:
-        send_message(chat_id, "Завершите вход в ChatGPT или дождитесь окончания срока ссылки, затем повторите /api.")
-        return
-    markup = {"inline_keyboard": [[{"text": "Создать ключ OpenAI", "url": "https://platform.openai.com/api-keys"}]]}
-    send_message(chat_id, "Создайте ключ проекта OpenAI и отправьте его одним сообщением в этот личный чат. Бот удалит сообщение перед проверкой ключа. Отмена — /cancel.", markup)
-    api_key_requests.add(chat_id)
+    clear_api_failure_message(chat_id)
+    api_key_requests.discard(chat_id)
+    api_setup_requests[chat_id] = {"step": "provider"}
+    send_message(chat_id, "Выберите API-провайдера. Можно подключить свой ключ; он будет сохранён зашифрованно.", {"inline_keyboard": [
+        [{"text": "OpenAI API", "callback_data": "api_provider:openai"}],
+        [{"text": "RouterAI", "callback_data": "api_provider:routerai"}],
+        [{"text": "OpenRouter", "callback_data": "api_provider:openrouter"}],
+        [{"text": "Другой OpenAI-compatible API", "callback_data": "api_provider:custom"}],
+    ]})
 
 
 def api_error(code: str) -> str:
-    if code in ("invalid_key", "api_http_401"):
-        return "OpenAI отклонил ключ. Создайте новый ключ проекта и попробуйте снова."
-    if code in ("api_http_403", "api_http_404"):
-        return "У ключа нет доступа к нужной модели или операции. Проверьте права ключа и доступ к модели в проекте OpenAI."
-    if code in ("api_http_402", "api_http_429"):
-        return "OpenAI API ограничил запрос. Проверьте баланс и лимиты проекта на platform.openai.com."
-    return "OpenAI API сейчас недоступен. Повторите запрос через некоторое время."
+    errors = {
+        "api_http_400": "Провайдер отклонил запрос. Проверьте точный ID модели и адрес API через /api.",
+        "api_http_401": "Провайдер отклонил API-ключ. Проверьте выбранного провайдера и ключ.",
+        "api_http_402": "Недостаточно средств на API-балансе.",
+        "api_http_403": "У проекта нет доступа к выбранной модели или API.",
+        "api_http_404": "Модель или адрес API не найдены. Повторите /api с правильным ID модели.",
+        "api_http_429": "Проверьте баланс и квоту API: провайдер ограничил запрос.",
+    }
+    if code in errors:
+        return errors[code]
+    if code == "invalid_key":
+        return "API-ключ должен быть одной строкой длиной от 12 до 500 символов. Проверьте ввод и попробуйте снова."
+    return "Не удалось безопасно сохранить API-подключение. Попробуйте ещё раз."
+
+
+API_PROVIDERS = {
+    "openai": {"label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-5.4-mini"},
+    "routerai": {"label": "RouterAI", "base_url": "https://routerai.ru/api/v1", "model": "openai/gpt-6-luna"},
+    "openrouter": {"label": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "model": "openai/gpt-4o-mini"},
+}
+
+
+def valid_api_endpoint(value: str) -> str:
+    try:
+        parsed = urlsplit(value.strip().rstrip("/"))
+        port = parsed.port
+    except ValueError:
+        raise SetupError("Адрес API некорректен. Пришлите базовый HTTPS-адрес, например https://api.example.com/v1.") from None
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise SetupError("Пришлите базовый HTTPS-адрес API, например https://api.example.com/v1.")
+    host = parsed.hostname.casefold()
+    if host in ("localhost", "localhost.localdomain") or host.endswith((".localhost", ".local", ".internal")):
+        raise SetupError("Нужен публичный HTTPS-адрес API.")
+    try:
+        if not ipaddress.ip_address(host).is_global:
+            raise SetupError("Нужен публичный HTTPS-адрес API.")
+    except ValueError:
+        if "." not in host:
+            raise SetupError("Нужен публичный HTTPS-адрес API.")
+    if port not in (None, 443):
+        raise SetupError("Для пользовательского API поддерживается HTTPS на стандартном порту 443.")
+    return value.strip().rstrip("/")
+
+
+def select_api_provider(chat_id: str, provider: str):
+    if provider not in ("openai", "routerai", "openrouter", "custom"):
+        return
+    data = {"provider": provider}
+    if provider == "custom":
+        api_setup_requests[chat_id] = {"step": "base_url", **data}
+        send_message(chat_id, "Пришлите базовый HTTPS-адрес OpenAI-compatible API, например https://api.example.com/v1. API-ключ не добавляйте в адрес. Отмена — /cancel.")
+        return
+    data.update(API_PROVIDERS[provider])
+    api_setup_requests[chat_id] = {"step": "model", **data}
+    send_message(chat_id, f"Провайдер: {data['label']}. Модель: {data['model']}.\nПришлите API-ключ отдельным сообщением, чтобы подключить эту модель. Чтобы выбрать другую, сначала пришлите её точный ID.\nПроверка отправит короткий запрос к модели и может списать средства у провайдера. Отмена — /cancel.")
 
 
 def connect_api_key(chat_id: str, key: str, message_id):
-    if not re.search(r"\bsk-[A-Za-z0-9_-]{16,500}", key):
-        send_message(chat_id, "Нужен ключ проекта OpenAI, начинающийся с sk-. Пришлите ключ отдельным сообщением или отправьте /cancel.")
-        return
     if message_id is None:
         return
+    clear_api_failure_message(chat_id)
     try:
         tg("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
     except (TelegramError, TimeoutError):
         send_message(chat_id, "Не удалось удалить сообщение. Удалите его и отправьте новый ключ через /api.")
         api_key_requests.discard(chat_id)
         return
+    if not 12 <= len(key.strip()) <= 500 or any(char.isspace() for char in key.strip()):
+        send_api_failure_message(chat_id, "Сообщение удалено, но формат ключа не распознан. Пришлите API-ключ отдельной строкой или отправьте /cancel.")
+        return
     try:
-        save_openai_key(chat_id, key)
+        save_api_key(chat_id, key.strip(), api_setup_requests.get(chat_id, {}))
     except SetupError as exc:
-        send_message(chat_id, str(exc) + " Пришлите ключ ещё раз или отправьте /cancel.")
+        send_api_failure_message(chat_id, str(exc) + " Пришлите ключ ещё раз или отправьте /cancel.")
         return
     api_key_requests.discard(chat_id)
-    send_message(chat_id, "✅ OpenAI API подключён. Следующие запросы пойдут через ваш проект OpenAI. Напишите тему поста.")
+    api_setup_requests.pop(chat_id, None)
+    main_menu_message(chat_id, "✅ Модель ответила на проверочный запрос. API подключён, ключ зашифрован.\n\n")
 
 
-def save_openai_key(chat_id: str, key: str):
-    if not re.fullmatch(r"sk-[A-Za-z0-9_-]{16,500}", key) or key.startswith("sk-admin-"):
-        raise SetupError("Нужен ключ проекта OpenAI, начинающийся с sk-.")
+def save_api_key(chat_id: str, key: str, config: dict):
+    if not 12 <= len(key) <= 500 or any(char.isspace() for char in key):
+        raise SetupError("API-ключ должен быть одной строкой длиной от 12 до 500 символов.")
     with chatgpt_logins_lock:
         if chat_id in chatgpt_logins:
             raise SetupError("Дождитесь завершения входа в ChatGPT, затем подключите ключ OpenAI API.")
     try:
         result = subprocess.run(
-            ["node", "siwc.mjs", "connect-api", chat_id], cwd=ROOT,
-            input=json.dumps({"apiKey": key}), capture_output=True,
+            [shutil.which("node") or r"C:/Program Files/nodejs/node.exe", "siwc.mjs", "connect-api", chat_id], cwd=ROOT,
+            input=json.dumps({"apiKey": key, "provider": {key: config[key] for key in ("provider", "base_url", "model")}}), capture_output=True,
             text=True, encoding="utf-8", timeout=50,
         )
     except (OSError, subprocess.TimeoutExpired):
         raise SetupError(api_error("")) from None
     if result.returncode:
         raise SetupError(api_error(result.stderr.strip()))
-
-
-def chatgpt_login_error(stderr: str) -> str:
-    match = re.search(r"(?:^|\n)oauth_error:([a-z_]+)(?:\r?\n|$)", stderr or "")
-    code = match.group(1) if match else ""
-    messages = {
-        "invalid_grant": "Временный код входа OpenAI истёк или уже использован. Нажмите «Подключить ChatGPT» и завершите вход по новой ссылке.",
-        "access_denied": "Вход отменён или разрешение не подтверждено. Нажмите «Подключить ChatGPT» и разрешите использование плана.",
-        "permission_missing": "ChatGPT не выдал разрешение на использование плана. Подключитесь снова и подтвердите доступ к тарифу.",
-        "secure_storage": "Windows не смог безопасно сохранить вход. Запустите бота от того же пользователя Windows и проверьте PowerShell.",
-        "registration": "OpenAI не завершил регистрацию подключения. Запустите вход ещё раз по новой ссылке.",
-        "network": "Не удалось связаться с OpenAI при завершении входа. Проверьте интернет и подключитесь по новой ссылке.",
-    }
-    return messages.get(code, "Не удалось завершить вход в ChatGPT. Нажмите «Подключить ChatGPT» и используйте новую ссылку.")
+    api_credentials.forget(chat_id)
+    api_credentials.remember(chat_id, key)
+    routerai_client.clear_cached_clients()
 
 
 def start_chatgpt_login(chat_id: str):
-    api_key_requests.discard(chat_id)
     with chatgpt_logins_lock:
-        active = chatgpt_logins.get(chat_id)
-        if active:
-            send_message(chat_id, "Подключение уже начато. Откройте выданную ссылку в Telegram Desktop на компьютере с ботом.")
+        current = chatgpt_logins.get(chat_id)
+        if current and current.poll() is None:
+            send_message(chat_id, "Вход уже начат. Откройте ссылку выше и завершите подключение.")
             return
         try:
             process = subprocess.Popen(
-                ["node", "siwc.mjs", "login-telegram", chat_id], cwd=ROOT,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8",
+                [shutil.which("node") or r"C:/Program Files/nodejs/node.exe", "siwc.mjs", "login-telegram", chat_id],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
             )
         except OSError:
-            send_message(chat_id, "Не удалось запустить подключение ChatGPT. Попробуйте позже.")
+            send_message(chat_id, "Не удалось запустить ChatGPT-вход: проверьте Node.js на сервере.")
             return
         chatgpt_logins[chat_id] = process
 
-    def finish_login():
-        def release_login():
+    def wait_for_login():
+        try:
+            line = process.stdout.readline()
+            info = json.loads(line) if line else {}
+            url = info.get("url", "")
+            if not url.startswith("https://auth.openai.com/"):
+                raise ValueError("OAuth URL missing")
+            send_message(chat_id, "Откройте ссылку, войдите в ChatGPT и подтвердите доступ. После подтверждения вернитесь сюда.", {
+                "inline_keyboard": [[{"text": "Войти через ChatGPT", "url": url}]]
+            })
+            _, error = process.communicate(timeout=610)
+            if process.returncode == 0:
+                main_menu_message(chat_id, "✅ ChatGPT подключён.\n\n")
+            else:
+                status = read_json(ROOT / ".auth" / "telegram" / str(chat_id) / "login-status.json", {})
+                stage = status.get("stage", "unknown")
+                code = status.get("provider_code") or status.get("code", "unknown")
+                send_message(chat_id, f"Вход ChatGPT не завершён. Этап: {stage}; код: {code}. Повторите /chatgpt. Ссылку нужно открывать на компьютере, где запущен бот.")
+                if error:
+                    print(f"ChatGPT login failed for {chat_id}: {error[-300:]}")
+        except Exception as exc:
+            if process.poll() is None:
+                process.terminate()
+            print(f"ChatGPT login flow failed ({type(exc).__name__}).")
+            try:
+                send_message(chat_id, "Не удалось начать вход. Проверьте соединение и попробуйте снова.")
+            except Exception:
+                pass
+        finally:
             with chatgpt_logins_lock:
                 if chatgpt_logins.get(chat_id) is process:
                     chatgpt_logins.pop(chat_id, None)
-                    return True
-                return False
 
-        def stop_process():
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-
-        try:
-            result = json.loads(process.stdout.readline())
-            link = result["url"]
-            markup = {"inline_keyboard": [[{"text": "Войти в ChatGPT", "url": link}]]}
-            send_message(chat_id, "Откройте ссылку в Telegram Desktop на компьютере с ботом. Войдите в ChatGPT и разрешите использование своего плана. Ссылка действует 10 минут.", markup)
-            exit_code = process.wait(timeout=660)
-            error_output = process.stderr.read()
-            if not release_login():
-                return
-            if exit_code == 0 and chatgpt_connected(chat_id):
-                send_message(chat_id, "✅ ChatGPT подключён. Напишите, какой пост подготовить, или отправьте /post с темой.")
-            else:
-                prompt_chatgpt(chat_id, chatgpt_login_error(error_output) + "\n\n")
-        except (ValueError, KeyError, OSError, TelegramError, subprocess.TimeoutExpired):
-            stop_process()
-            error_output = ""
-            if process.stderr:
-                try:
-                    error_output = process.stderr.read()
-                except OSError:
-                    pass
-            if not release_login():
-                return
-            try:
-                prompt_chatgpt(chat_id, chatgpt_login_error(error_output) + "\n\n")
-            except TelegramError:
-                pass
-        finally:
-            stop_process()
-            for stream in (process.stdout, process.stderr):
-                if stream:
-                    stream.close()
-            release_login()
-
-    threading.Thread(target=finish_login, daemon=True).start()
+    threading.Thread(target=wait_for_login, daemon=True).start()
 
 
-def send_photo(chat_id, image: bytes, caption: str, markup: dict):
+def send_photo(chat_id, image: bytes, caption: str, markup: dict, parse_mode: str | None = None):
     boundary = uuid.uuid4().hex
     fields = {"chat_id": str(chat_id), "caption": caption, "reply_markup": json.dumps(markup, ensure_ascii=False)}
+    if parse_mode:
+        fields["parse_mode"] = parse_mode
     parts = []
     for key, value in fields.items():
         parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode("utf-8"))
@@ -525,91 +745,120 @@ def is_clarification(text: str, *, short_question: bool = True) -> bool:
     ) or (short_question and opening.endswith("?") and not re.search(r"[.!?]\s", opening[:-1])))
 
 
+def is_post_followup(chat_id: str, text: str) -> bool:
+    if len(text) > 900 or re.match(r"^(?:нет|не надо|отмена|передумал|/)", text.strip().casefold()):
+        return False
+    history = state.get("chats", {}).get(str(chat_id), [])
+    last_assistant = next((item.get("text", "") for item in reversed(history) if item.get("role") == "assistant"), "")
+    previous_user = next((item.get("text", "") for item in reversed(history) if item.get("role") == "user"), "")
+    return bool(
+        previous_user
+        and detect_mode(previous_user) == "post"
+        and re.search(r"\?|\b(?:уточните|расскажите|что именно|какие именно|чтобы предложить)\b", last_assistant, re.I)
+    )
+
+
 def request_text(chat_id: str, instructions: str, prompt: str) -> str:
-    with chatgpt_logins_lock:
-        if chat_id in chatgpt_logins:
-            raise SetupError("Завершите подключение ChatGPT в браузере и повторите запрос.")
-    provider = ai_provider(chat_id)
-    if provider is None:
-        raise SetupError("Для генерации подключите ChatGPT через /chatgpt или OpenAI API через /api.")
+    if not ai_provider(chat_id):
+        raise SetupError("Mark пока не подключён. Подключите ChatGPT кнопкой в профиле или выберите API-провайдера командой /api.")
     today = bot_time().date().isoformat()
-    usage = state.setdefault("usage", {})
-    if usage.get("date") != today:
-        usage.clear()
-        usage.update(date=today, total=0, users={})
-    count = usage["users"].get(chat_id, 0)
-    if usage["total"] >= DAILY_AI_LIMIT or count >= DAILY_USER_LIMIT:
-        raise SetupError("Дневной лимит AI-запросов исчерпан. Попробуйте завтра.")
-    usage["users"][chat_id] = count + 1
-    usage["total"] += 1
-    write_json(STATE_FILE, state)
-    finished = threading.Event()
-
-    def show_typing():
-        while not finished.is_set():
-            try:
-                tg("sendChatAction", {"chat_id": chat_id, "action": "typing"})
-            except Exception:
-                pass
-            if finished.wait(4):
-                break
-
-    typing = threading.Thread(target=show_typing, daemon=True)
-    typing.start()
+    with bot_state_lock:
+        usage = state.setdefault("usage", {})
+        if usage.get("date") != today:
+            usage.clear()
+            usage.update(date=today, total=0, users={})
+        count = usage["users"].get(chat_id, 0)
+        if usage["total"] >= DAILY_AI_LIMIT or count >= DAILY_USER_LIMIT:
+            raise SetupError("Дневной лимит AI-запросов исчерпан. Попробуйте завтра.")
+        usage["users"][chat_id] = count + 1
+        usage["total"] += 1
+        write_json(STATE_FILE, state)
     try:
-        request = subprocess.run(
-            ["node", "siwc.mjs", "infer-api" if provider == "api" else "infer", chat_id], cwd=ROOT,
-            input=json.dumps({"prompt": prompt, "instructions": instructions}, ensure_ascii=False),
-            capture_output=True, text=True, encoding="utf-8", timeout=120,
-        )
-    finally:
-        finished.set()
-        typing.join(timeout=1)
-    if request.returncode:
-        if provider == "api":
-            raise SetupError(api_error(request.stderr.strip()) + " Чтобы заменить ключ, отправьте /api.")
-        raise SetupError("ChatGPT не ответил. Попробуйте ещё раз. Для повторного подключения используйте /chatgpt.")
-    answer = json.loads(request.stdout).get("text", "").strip()
-    if not answer:
-        raise RuntimeError("Модель вернула пустой ответ")
-    return answer
+        selected_provider = ai_provider(chat_id)
+        if selected_provider == "chatgpt":
+            try:
+                result = subprocess.run(
+                    [shutil.which("node") or r"C:/Program Files/nodejs/node.exe", "siwc.mjs", "infer-chatgpt", chat_id],
+                    cwd=ROOT, input=json.dumps({"instructions": instructions, "prompt": prompt}, ensure_ascii=False),
+                    capture_output=True, text=True, encoding="utf-8", timeout=180,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                raise SetupError("ChatGPT не ответил вовремя. Повторите запрос.") from None
+            if result.returncode:
+                raise SetupError("Не удалось получить ответ ChatGPT. Переподключите ChatGPT через кнопку в профиле.")
+            try:
+                return json.loads(result.stdout).get("text", "")
+            except (ValueError, AttributeError):
+                raise SetupError("ChatGPT вернул некорректный ответ. Повторите запрос.") from None
+        provider_config = api_credentials.provider_config(chat_id)
+        personal_key = api_credentials.get_api_key(chat_id)
+        if personal_key:
+            return routerai_client.complete(
+                instructions, prompt, memory_store=user_database, workspace_id=str(chat_id),
+                api_key=personal_key, base_url=provider_config.get("base_url", "https://api.openai.com/v1"),
+                model=provider_config.get("model") or "gpt-5.4-mini",
+            )
+        return routerai_client.complete(instructions, prompt, memory_store=user_database, workspace_id=str(chat_id))
+    except RuntimeError as exc:
+        raise SetupError(str(exc)) from None
 
 
 def post_body(answer: str) -> str | None:
-    body = re.sub(r"^```(?:text)?\s*|\s*```$", "", answer.strip(), flags=re.IGNORECASE)
-    body = re.sub(r"^(?:ПОСТ|ГОТОВЫЙ ПОСТ)\s*:?[ \t]*\n?", "", body, count=1, flags=re.IGNORECASE).strip()
-    body = re.sub(r"^(?:Конечно[!,.:]?\s*(?:вот\s+)?(?:готовый\s+)?пост[:.]?\s*|Вот готовый пост[:.]?\s*)", "", body, count=1, flags=re.IGNORECASE)
-    if body and text_length(body) <= 900 and not is_clarification(body) and not any(is_clarification(p, short_question=False) for p in re.split(r"\n\s*\n", body)):
+    marker, _, body = answer.partition("\n")
+    body = body.strip()
+    if marker.strip() == "ПОСТ" and body and text_length(body) <= 900 and not is_clarification(body) and not any(is_clarification(p, short_question=False) for p in re.split(r"\n\s*\n", body)):
         return body
     return None
 
 
-def openai_text(chat_id: str, user_text: str, extra: str = "", *, post: bool = False) -> str:
-    profile = workspaces[chat_id]["profile"]
-    saved_history = state["chats"].setdefault(str(chat_id), [])
-    history = [] if post else saved_history[-8:]
-    transcript = "\n".join(f"{item['role']}: {item['text']}" for item in history)
-    task = (
-        "Напиши готовый пост для Telegram как редактор, которому интересна сама тема. "
-        "Выбери один угол подачи под задачу: неожиданная связь между известными фактами, конкретный вопрос читателю, "
-        "небольшая история из известных деталей или практическая польза. В первой строке дай короткий заголовок, "
-        "который подходит именно этому посту и связан с его темой. "
-        "После заголовка оставь пустую строку. Раскрой тему в 2–4 коротких абзацах, чередуй короткие и более длинные "
-        "фразы. Используй точные существительные и активные глаголы, называй участников и события по имени. "
-        "Покажи, что в событии может зацепить аудиторию. Заверши запоминающейся фразой по теме или вопросом, "
-        "на который читателю захочется ответить. "
-        "До трёх уместных эмодзи по смыслу, без Markdown, повторов заголовка, канцелярита, "
-        "шаблонных фраз «Рады сообщить» и «Это больше, чем просто», натянутых метафор и лишних хештегов. "
-        "Если деталей мало, сократи пост и опусти неизвестные детали, включая условия задания, даты и результаты. "
-        "Если известно только, что компания предоставила задание для мероприятия, этого достаточно для короткой публикации. "
-        "Не задавай уточняющих вопросов заказчику, не добавляй заглушки и не выдумывай факты. "
-        "Не более 800 символов, включая пробелы. Начни ответ с отдельной строки ПОСТ, затем напиши только текст для канала."
-        if post else "Ответь на вопрос пользователя. При необходимости задай короткий уточняющий вопрос."
-    )
-    instructions = (
-        f"Ты AI-маркетолог компании. Отвечай по-русски, естественно и по делу. {task}\n\n"
-        f"ПРОФИЛЬ КОМПАНИИ:\n{json.dumps(profile, ensure_ascii=False)}\n\n"
-        f"ПРЕДЫДУЩИЙ ДИАЛОГ:\n{transcript or 'пока нет'}"
+def openai_text(chat_id: str, user_text: str, extra: str = "", *, post: bool = False, mode: str | None = None) -> str:
+    chat_id = str(chat_id)
+    with research_sources_lock:
+        research_sources.pop(chat_id, None)
+    report("context", "Читаю профиль и память компании…")
+    workspace = ensure_workspace(chat_id)
+    user_database.import_history(chat_id, state["chats"].get(chat_id, []))
+    profile = workspace["profile"]
+    history = user_database.recent_messages(chat_id) or state["chats"].get(str(chat_id), [])[-20:]
+    effective_mode = "post" if post else (mode or detect_mode(user_text))
+    sources = []
+    if effective_mode == "post":
+        report("research", "Ищу проверяемые факты в интернете…")
+        company_name = str(profile.get("name", "")).strip()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                topic_search = pool.submit(search_web, f"{user_text} {company_name}".strip(), 3)
+                company_search = pool.submit(search_web, f"{company_name} компания", 3) if company_name else None
+                found = topic_search.result(timeout=9)
+                if company_search:
+                    found += company_search.result(timeout=9)
+        except Exception:
+            found = []
+        seen_sources = set()
+        sources = []
+        for item in found:
+            if item["url"] not in seen_sources:
+                seen_sources.add(item["url"])
+                sources.append(item)
+            if len(sources) >= 5:
+                break
+        if sources:
+            research_context = format_research(sources)
+            research_note = "ПРОВЕРЕННЫЕ ВЕБ-ИСТОЧНИКИ (используй только относящиеся к теме факты; неизвестные детали не додумывай):\n" + research_context
+        else:
+            research_note = "Веб-поиск сейчас не вернул надёжных источников. Не останавливай подготовку: используй профиль компании и нейтральные общеизвестные сведения, не придумывай факты."
+        extra = "\n\n".join(part for part in (extra, research_note) if part)
+        with research_sources_lock:
+            research_sources[chat_id] = sources
+    analytics_summary = user_database.analytics(chat_id, limit=5) if effective_mode in ("analytics", "marketing", "breakdown") else None
+    instructions = build_instructions(
+        profile=profile,
+        mode=effective_mode,
+        history=history,
+        analytics_summary=analytics_summary,
+        extra=extra,
+        memory=user_database.memory(chat_id),
+        style=workspace.get("post_style", DEFAULT_POST_STYLE),
     )
     prompt = (extra + "\n" if extra else "") + user_text
     answer = request_text(chat_id, instructions, prompt)
@@ -620,9 +869,12 @@ def openai_text(chat_id: str, user_text: str, extra: str = "", *, post: bool = F
             answer = post_body(request_text(chat_id, retry, prompt))
         if answer is None:
             raise SetupError("Модель не вернула готовый пост. Попробуйте повторить запрос.")
-    saved_history.extend([{"role": "user", "text": user_text}, {"role": "assistant", "text": answer}])
-    state["chats"][str(chat_id)] = saved_history[-16:]
-    write_json(STATE_FILE, state)
+    user_database.append_exchange(chat_id, user_text, answer)
+    with bot_state_lock:
+        visible = state["chats"].setdefault(str(chat_id), [])
+        visible.extend([{"role": "user", "text": user_text, "mode": effective_mode}, {"role": "assistant", "text": answer, "mode": effective_mode}])
+        state["chats"][str(chat_id)] = visible[-60:]
+        write_json(STATE_FILE, state)
     return answer
 
 
@@ -676,6 +928,10 @@ def send_draft(chat_id: str, text: str, replaces: dict | None = None, photo_id: 
     else:
         sent = send_message(chat_id, f"📝 Черновик для {label}\n\n{text}\n\nПубликация сразу после одобрения. Для правок напишите «переделай: …».", markup)
     draft = {"chat_id": chat_id, "channel": channel, "text": text, "status": "pending", "preview_message_id": sent["message_id"]}
+    with research_sources_lock:
+        sources = research_sources.pop(str(chat_id), [])
+    if sources:
+        draft["research_sources"] = sources
     if photo_id:
         draft["photo_id"] = photo_id
         draft["photo_source"] = photo_source or {"kind": "user"}
@@ -683,6 +939,11 @@ def send_draft(chat_id: str, text: str, replaces: dict | None = None, photo_id: 
     if replaces:
         replaces["status"] = "superseded"
     write_json(STATE_FILE, state)
+    if sources:
+        source_text = "🔎 Факты для черновика проверены по источникам:\n" + "\n".join(
+            f"{index}. {item['title']} — {item['url']}" for index, item in enumerate(sources, 1)
+        )
+        send_message(chat_id, source_text[:3500])
     if replaces:
         clear_draft_buttons(replaces)
     return draft
@@ -707,7 +968,7 @@ def attach_image_bytes(chat_id, draft, image, source):
 
 def add_draft_image(chat_id: str, draft: dict, instruction: str = ""):
     if not images_configured(chat_id):
-        raise SetupError("Для генерации изображения подключите OpenAI API через /api. Поиск лицензированных фото и публикация текста работают без API-ключа.")
+        raise SetupError("Для генерации изображения подключите личный OpenAI API командой /api.")
     if text_length(draft["text"]) > 1024:
         raise SetupError("Сначала попросите сократить пост до 900 символов: «переделай: сократи до 900 символов».")
     today = bot_time().date().isoformat()
@@ -722,12 +983,9 @@ def add_draft_image(chat_id: str, draft: dict, instruction: str = ""):
     usage["total"] += 1
     write_json(STATE_FILE, state)
     send_message(chat_id, "🎨 Создаю иллюстрацию к посту. Это может занять несколько минут. Публикация будет только после вашего одобрения.")
-    profile = json.dumps(workspaces[chat_id]["profile"], ensure_ascii=False)
-    prompt = (
-        "Создай качественную иллюстрацию для публикации компании в Telegram. "
-        "Изображение должно соответствовать теме поста. Без текста, водяных знаков и выдуманных логотипов. "
-        "Для событий используй концептуальную иллюстрацию, не выдавай её за документальное фото.\n"
-        f"Компания: {profile}\nПост: {draft['text']}\nПожелания к изображению: {instruction[:2000]}"
+    prompt = build_image_prompt(
+        workspaces[chat_id]["profile"], draft["text"], instruction,
+        style=workspaces[chat_id].get("post_style", DEFAULT_POST_STYLE),
     )
     image = generate_image(prompt, chat_id)
     return attach_image_bytes(chat_id, draft, image, {"kind": "generated"})
@@ -777,7 +1035,18 @@ def local_image_query(text, instruction=""):
 
 def add_web_image(chat_id, draft, instruction="", fallback=True):
     send_message(chat_id, "🔎 Подбираю иллюстрацию к посту. Прикреплённое вами фото можно использовать вместо неё.")
-    query = local_image_query(draft.get("text", ""), instruction)
+    query = ""
+    try:
+        plan = read_model_json(request_text(
+            chat_id,
+            "Подбери поисковый запрос на английском для Wikimedia Commons по тексту поста. Верни JSON: {\"query\": \"...\", \"generate\": false}.",
+            f"Пост: {draft.get('text', '')}\nПожелания: {instruction}",
+        ))
+        query = str(plan.get("query") or "").strip()
+    except (SetupError, RuntimeError):
+        query = local_image_query(draft.get("text", ""), instruction)
+    if not query:
+        query = local_image_query(draft.get("text", ""), instruction)
     if not query:
         raise SetupError("Не смог выделить тему для поиска. Добавьте в запрос несколько слов о нужной сцене.")
     try:
@@ -790,7 +1059,19 @@ def add_web_image(chat_id, draft, instruction="", fallback=True):
     old_source = draft.get("photo_source", {}).get("url")
     candidates = [item for item in candidates if item["url"] != old_source]
     if candidates:
-        selected = candidates[0]
+        idx = 0
+        try:
+            choice = read_model_json(request_text(
+                chat_id,
+                "Выбери наиболее подходящее фото из списка кандидатов. Верни JSON: {\"index\": 0}.",
+                json.dumps([{"title": c.get("title"), "description": c.get("description")} for c in candidates], ensure_ascii=False),
+            ))
+            picked = choice.get("index", 0)
+            if isinstance(picked, int) and 0 <= picked < len(candidates):
+                idx = picked
+        except (SetupError, RuntimeError):
+            idx = 0
+        selected = candidates[idx]
         try:
             image = download_image(selected["download_url"])
         except WebImageError as exc:
@@ -799,25 +1080,34 @@ def add_web_image(chat_id, draft, instruction="", fallback=True):
             source = {key: value for key, value in selected.items() if key != "download_url"}
             return attach_image_bytes(chat_id, draft, image, source)
     if fallback and images_configured(chat_id):
-        send_message(chat_id, "В открытых фотобанках не нашёл подходящего файла. Создам авторскую иллюстрацию через подключённый API.")
+        send_message(chat_id, "В открытых фотобанках не нашёл подходящего файла. Создам авторскую иллюстрацию через ваш API.")
         return add_draft_image(chat_id, draft, instruction)
     if fallback:
         suffix = f" Поиск: {search_error}" if search_error else ""
-        raise SetupError("Не нашёл свободно используемое фото. Отправьте своё изображение или подключите OpenAI API для генерации." + suffix)
+        raise SetupError("Не нашёл свободно используемое фото. Отправьте своё изображение или подключите API командой /api." + suffix)
     suffix = f" Поиск: {search_error}" if search_error else ""
-    raise SetupError("Не нашёл подходящее лицензированное фото. Уточните описание, пришлите своё фото или подключите OpenAI API." + suffix)
+    raise SetupError("Не нашёл подходящее лицензированное фото. Уточните описание, пришлите своё фото или подключите API командой /api." + suffix)
 
 
-def prepare_post(chat_id, text, request, replaces=None, upload=None):
+def prepare_post(chat_id, text, request, replaces=None, upload=None, generated_image=False):
     if upload:
         if upload["kind"] == "photo":
             return send_draft(chat_id, text, replaces=replaces, photo_id=upload["file_id"], photo_source={"kind": "user"})
-        return attach_uploaded_document(chat_id, text, replaces, upload)
+        result = attach_uploaded_document(chat_id, text, replaces, upload)
+        with research_sources_lock:
+            sources = research_sources.pop(str(chat_id), [])
+        if sources:
+            result["research_sources"] = sources
+            write_json(STATE_FILE, state)
+            send_message(chat_id, "🔎 Факты для черновика проверены по источникам:\n" + "\n".join(
+                f"{index}. {item['title']} — {item['url']}" for index, item in enumerate(sources, 1)
+            )[:3500])
+        return result
     if re.search(r"без\s+(?:фото|картин\w*|изображени\w*|иллюстраци\w*)|только\s+текст", request.lower()):
         return send_draft(chat_id, text, replaces=replaces)
     draft = {"channel": workspaces[chat_id]["channel"], "text": text, "chat_id": chat_id, "status": "pending"}
     try:
-        if re.search(r"(?:сгенерируй|нарисуй)", request.lower()):
+        if generated_image or re.search(r"(?:сгенерируй|нарисуй)", request.lower()):
             result = add_draft_image(chat_id, draft, request)
         else:
             result = add_web_image(chat_id, draft, request)
@@ -832,10 +1122,18 @@ def prepare_post(chat_id, text, request, replaces=None, upload=None):
     except Exception:
         send_draft(chat_id, text, replaces=replaces)
         raise SetupError("Текст сохранён. Не удалось подобрать иллюстрацию; можно добавить своё фото или повторить поиск.") from None
+    with research_sources_lock:
+        sources = research_sources.pop(str(chat_id), [])
+    if sources:
+        result["research_sources"] = sources
     if replaces:
         replaces["status"] = "superseded"
         write_json(STATE_FILE, state)
         clear_draft_buttons(replaces)
+    if sources:
+        send_message(chat_id, "🔎 Факты для черновика проверены по источникам:\n" + "\n".join(
+            f"{index}. {item['title']} — {item['url']}" for index, item in enumerate(sources, 1)
+        )[:3500])
     return result
 
 
@@ -906,7 +1204,7 @@ def channel_address(text: str) -> str:
     raise SetupError("Пришлите @имя_канала, ссылку t.me/имя_канала или числовой ID закрытого канала.")
 
 
-def check_channel(channel: str, chat_id: str) -> dict:
+def check_channel(channel: str, chat_id: str | None = None) -> dict:
     global BOT_ID
     info = tg("getChat", {"chat_id": channel})
     if info["type"] != "channel":
@@ -916,14 +1214,16 @@ def check_channel(channel: str, chat_id: str) -> dict:
     bot = tg("getChatMember", {"chat_id": info["id"], "user_id": BOT_ID})
     if bot["status"] != "administrator" or not bot.get("can_post_messages"):
         raise SetupError("Добавьте бота в администраторы канала с правом публикации и попробуйте снова.")
-    member = tg("getChatMember", {"chat_id": info["id"], "user_id": int(chat_id)})
-    if member["status"] != "creator" and not (member["status"] == "administrator" and member.get("can_post_messages")):
-        raise SetupError("Для подключения канала у вашего аккаунта должно быть право публикации в нём.")
+    if chat_id is not None:
+        member = tg("getChatMember", {"chat_id": info["id"], "user_id": int(chat_id)})
+        if member["status"] != "creator" and not (member["status"] == "administrator" and member.get("can_post_messages")):
+            raise SetupError("Для подключения канала у вашего аккаунта должно быть право публикации в нём.")
     return info
 
 
 def start_setup(chat_id: str, sender: dict | None = None):
     api_key_requests.discard(chat_id)
+    api_setup_requests.pop(chat_id, None)
     workspace = workspaces.get(chat_id, {})
     registered = workspace.get("registration", {})
     account = user_database.get(chat_id) or {}
@@ -968,7 +1268,7 @@ def setup_step(chat_id: str, text: str, setup: dict):
         start_setup(chat_id)
         return
     limits = {"name": 80, "company": 150, "description": 2000}
-    if step == "email":
+    if step == "email" or (step == "name" and "@" in text and not setup.get("email")):
         email = text.strip().casefold()
         if not valid_email(email):
             send_message(chat_id, "Email выглядит неверно. Введите адрес вида name@example.com.")
@@ -1015,7 +1315,7 @@ def setup_step(chat_id: str, text: str, setup: dict):
         send_setup_prompt(chat_id, setup)
         return
     try:
-        channel = check_channel(channel_address(text), chat_id)
+        channel = check_channel(channel_address(text))
     except SetupError as exc:
         send_message(chat_id, str(exc))
         return
@@ -1025,7 +1325,7 @@ def setup_step(chat_id: str, text: str, setup: dict):
     workspace = workspaces.setdefault(chat_id, {})
     registered_at = workspace.get("registration", {}).get("registered_at", bot_time().isoformat())
     account = user_database.get(chat_id) or {}
-    email = account.get("email", setup.get("email", ""))
+    email = account.get("email", setup.get("email", "")) or f"user{chat_id}@telegram.local"
     workspace.update(
         channel=str(channel["id"]),
         channel_label=("@" + channel["username"]) if channel.get("username") else channel.get("title", str(channel["id"])),
@@ -1033,23 +1333,23 @@ def setup_step(chat_id: str, text: str, setup: dict):
         registration={"display_name": setup["display_name"], "telegram_user_id": chat_id, "email": email,
                       "telegram_username": setup.get("telegram_username", ""), "registered_at": registered_at},
     )
-    user_database.save(
-        chat_id, email, {}, display_name=setup["display_name"],
-        telegram_username=setup.get("telegram_username", ""),
-        company_name=setup["company_name"], company_description=setup["description"],
-        channel_id=str(channel["id"]), channel_label=workspace["channel_label"],
-        registered_at=registered_at,
-    )
+    try:
+        user_database.save(
+            chat_id, email, {}, display_name=setup["display_name"],
+            telegram_username=setup.get("telegram_username", ""),
+            company_name=setup["company_name"], company_description=setup["description"],
+            channel_id=str(channel["id"]), channel_label=workspace["channel_label"],
+            registered_at=registered_at,
+        )
+    except OSError:
+        pass
     state["setup"].pop(chat_id)
     state.setdefault("uploads", {}).pop(chat_id, None)
     state["chats"].pop(chat_id, None)
     retire_drafts(chat_id)
     write_json(STATE_FILE, state)
     summary = f"✅ {setup['display_name']}, {('профиль обновлён' if setup.get('mode') == 'edit' else 'регистрация завершена')}!\nКомпания: {setup['company_name']}\nКанал: {workspace['channel_label']}\n\n"
-    if ai_provider(chat_id):
-        send_message(chat_id, summary + "Напишите, какой пост подготовить.", {"inline_keyboard": account_buttons()})
-    else:
-        prompt_chatgpt(chat_id, summary)
+    prompt_chatgpt(chat_id, summary + "")
 
 
 @with_bot_state
@@ -1059,11 +1359,15 @@ def handle_message(message: dict):
     if not chat_id:
         return
     if re.search(r"\bsk-[A-Za-z0-9_-]{16,500}", text):
+        flow = api_setup_requests.get(chat_id, {})
+        if flow.get("step") == "model" and flow.get("model") and re.fullmatch(r"sk-[A-Za-z0-9_-]{16,500}", text):
+            flow["step"] = "key"
+            api_key_requests.add(chat_id)
         if chat_id in api_key_requests and (message.get("text") or "").strip() == text:
             connect_api_key(chat_id, text, message.get("message_id"))
         else:
             delete_private_message(chat_id, message.get("message_id"))
-            send_message(chat_id, "Для подключения ключа сначала отправьте /api, затем пришлите ключ отдельным сообщением.")
+            send_message(chat_id, "Сообщение с ключом удалено. Чтобы подключить личный ключ, сначала отправьте /api, затем пришлите ключ отдельным сообщением.")
         return
     upload = None
     photos = message.get("photo") or []
@@ -1092,6 +1396,31 @@ def handle_message(message: dict):
         write_json(STATE_FILE, state)
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text.startswith("/") else ""
     workspace = workspaces.get(chat_id)
+    api_flow = api_setup_requests.get(chat_id)
+    if api_flow and command:
+        clear_api_failure_message(chat_id)
+        api_setup_requests.pop(chat_id, None)
+        api_key_requests.discard(chat_id)
+        api_flow = None
+    if api_flow and not command and not upload and api_flow.get("step") in ("base_url", "model"):
+        value = text.strip()
+        if api_flow["step"] == "base_url":
+            try:
+                api_flow["base_url"] = valid_api_endpoint(value)
+            except SetupError as exc:
+                send_message(chat_id, str(exc))
+                return
+            api_flow["step"] = "model"
+            send_message(chat_id, "Теперь пришлите точное название модели, поддерживаемой вашим API-провайдером.")
+            return
+        if not value or len(value) > 160 or any(char.isspace() for char in value):
+            send_message(chat_id, "Сейчас настраиваем API. Пришлите ID модели одной строкой или ключ для модели по умолчанию. Чтобы вернуться к постам, отправьте /cancel или /post с темой.")
+            return
+        api_flow["model"] = value
+        api_flow["step"] = "key"
+        api_key_requests.add(chat_id)
+        send_message(chat_id, f"Модель сохранена. Теперь отправьте API-ключ {api_flow.get('label', api_flow.get('provider', 'провайдера'))} отдельным сообщением. Бот удалит сообщение и сохранит ключ зашифрованно. Не отправляйте пароль от аккаунта. Отмена — /cancel.")
+        return
     if command == "/start" and text.split(maxsplit=1)[1:] == ["chatgpt"] and (workspace or {}).get("registration"):
         start_chatgpt_login(chat_id)
         return
@@ -1102,6 +1431,22 @@ def handle_message(message: dict):
             start_api_login(chat_id)
         else:
             prompt_chatgpt(chat_id)
+        return
+    if command == "/style":
+        if not (workspace or {}).get("registration"):
+            send_message(chat_id, "Сначала завершите регистрацию. Для начала отправьте /start.")
+            return
+        value = text.partition(" ")[2].strip() if " " in text else ""
+        if value:
+            selected = post_style_key(value)
+            if not selected:
+                send_message(chat_id, "Не узнал стиль. Откройте /style и выберите вариант из списка.")
+                return
+            workspace["post_style"] = selected
+            write_json(STATE_FILE, state)
+            send_message(chat_id, f"✅ Стиль постов изменён: {POST_STYLES[selected]['label']}.")
+        else:
+            send_message(chat_id, post_style_message(chat_id), post_style_keyboard(chat_id))
         return
     if command == "/chatgpt":
         if not (workspace or {}).get("registration"):
@@ -1117,10 +1462,18 @@ def handle_message(message: dict):
         start_setup(chat_id, message.get("from"))
         return
     if command == "/cancel":
+        clear_api_failure_message(chat_id)
         api_key_requests.discard(chat_id)
+        api_setup_requests.pop(chat_id, None)
         reset_requests.pop(chat_id, None)
         state.setdefault("setup", {}).pop(chat_id, None)
         state.setdefault("uploads", {}).pop(chat_id, None)
+        post_request = state.setdefault("post_style_requests", {}).pop(chat_id, None)
+        if post_request:
+            try:
+                tg("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": post_request.get("message_id"), "reply_markup": {"inline_keyboard": []}})
+            except TelegramError:
+                pass
         write_json(STATE_FILE, state)
         send_message(chat_id, "Настройка и отложенное фото отменены. Сохранённый профиль и черновик остались. Начать настройку — /setup.")
         return
@@ -1131,10 +1484,14 @@ def handle_message(message: dict):
         if not workspace:
             start_setup(chat_id)
             return
-        if command == "/start" and not ai_provider(chat_id):
-            prompt_chatgpt(chat_id)
+        if command == "/start":
+            main_menu_message(chat_id)
             return
-        send_message(chat_id, "Напишите задачу или /post тема. Можно прикрепить фото с подписью: оно попадёт в пост. Без вашего фото подберу иллюстрацию из интернета, при необходимости сгенерирую. Для поста без фото добавьте «только текст».\n/register — регистрация\n/profile — мой профиль\n/setup — изменить данные\n/ai — способ подключения\n/chatgpt — подключить ChatGPT\n/api — подключить ключ OpenAI\n/analytics — публикации, реакции и комментарии\n/findimage описание — поиск фото к черновику\n/image описание — генерация картинки\n/schedule — расписание\n/status — статус черновика\n/cancel — отменить настройку или отложенное фото\n«переделай: …» — изменить последний черновик", {"inline_keyboard": account_buttons()})
+        send_message(chat_id, "Команды Mark:\n/start — главное меню\n/help — эта справка\n/post тема — выбрать стиль, подготовить пост и отправить черновик на согласование\n/style — выбрать стиль постов по умолчанию (официальный, весёлый для соцсетей, тёплый командный, новостной, вдохновляющий)\n/profile — профиль компании\n/setup — изменить профиль и канал\n/register — регистрация\n/chatgpt — подключить ChatGPT\n/api — подключить OpenAI, RouterAI, OpenRouter или совместимый API\n/ai — варианты подключения генерации\n/memory — факты о компании, сохранённые в памяти\n/analytics — аналитика публикаций\n/findimage описание — найти фото для черновика\n/image описание — создать иллюстрацию\n/schedule HH:MM — включить ежедневный черновик\n/schedule off — выключить расписание\n/status — состояние канала и черновика\n/cancel — отменить настройку или выбор стиля\n/whoami — показать ваш Telegram ID\n\nМожно написать запрос обычным сообщением или приложить фото. «Переделай: …» изменит последний черновик. Посты всегда отправляются на согласование перед публикацией.")
+        return
+    if command == "/memory":
+        facts = user_database.memory(chat_id)
+        send_message(chat_id, "Память компании:\n" + ("\n".join(f"{k}: {v}" for k, v in facts.items()) or "Пока пуста. Расскажите Mark о компании."))
         return
     if command == "/profile":
         if not workspace or not workspace.get("registration"):
@@ -1142,7 +1499,8 @@ def handle_message(message: dict):
             return
         registration = workspace["registration"]
         profile = workspace["profile"]
-        send_message(chat_id, f"Ваш профиль\nИмя: {registration['display_name']}\nEmail: {registration.get('email', '')}\nКомпания: {profile.get('name', '')}\nОписание: {profile.get('description', '')}\nКанал: {workspace.get('channel_label', workspace['channel'])}\nИзменить — /setup.", {"inline_keyboard": account_buttons()})
+        style = POST_STYLES.get(workspace.get("post_style", DEFAULT_POST_STYLE), POST_STYLES[DEFAULT_POST_STYLE])["label"]
+        send_message(chat_id, f"Ваш профиль\nИмя: {registration['display_name']}\nEmail: {registration.get('email', '')}\nКомпания: {profile.get('name', '')}\nОписание: {profile.get('description', '')}\nКанал: {workspace.get('channel_label', workspace['channel'])}\nСтиль постов: {style} (/style)\nИзменить — /setup.", {"inline_keyboard": profile_buttons()})
         return
     if command == "/schedule":
         if not workspace:
@@ -1242,9 +1600,6 @@ def handle_message(message: dict):
     if not workspace:
         start_setup(chat_id)
         return
-    if not ai_provider(chat_id):
-        prompt_chatgpt(chat_id)
-        return
     try:
         existing = pending_for(chat_id)
         if upload and not text:
@@ -1255,11 +1610,47 @@ def handle_message(message: dict):
                 write_json(STATE_FILE, state)
                 send_message(chat_id, "Фото сохранено. Теперь напишите, о чём сделать пост — использую именно это изображение. Отмена — /cancel.")
             return
+        if not ai_provider(chat_id):
+            prompt_chatgpt(chat_id)
+            return
         waiting_upload = state.get("uploads", {}).get(chat_id)
         if not upload and not command:
             upload = waiting_upload
         if command == "/post" and not upload:
             upload = waiting_upload
+        if command == "/post":
+            topic = text.partition(" ")[2].strip()
+            if not topic:
+                send_message(chat_id, "Напишите тему после команды. Например: /post о дне рождения компании")
+                return
+            request_id = uuid.uuid4().hex
+            replace_draft_id = next((draft_id for draft_id, draft in state.get("drafts", {}).items() if draft is existing), None)
+            post_request = {
+                "id": request_id,
+                "text": topic,
+                "upload": upload,
+                "replace_draft_id": replace_draft_id,
+                "created_at": time.time(),
+            }
+            state.setdefault("post_style_requests", {})[chat_id] = post_request
+            write_json(STATE_FILE, state)
+            sent = send_message(
+                chat_id,
+                "Выберите стиль текста для этого поста. После выбора начну искать факты и готовить черновик.",
+                post_request_style_keyboard(chat_id, request_id),
+            )
+            if sent and sent.get("message_id"):
+                post_request["message_id"] = sent["message_id"]
+                write_json(STATE_FILE, state)
+            return
+        pending_post_request = state.get("post_style_requests", {}).get(chat_id)
+        if pending_post_request and not command:
+            selected_style = post_style_key(text)
+            if selected_style:
+                generate_post_after_style(chat_id, pending_post_request["id"], selected_style)
+            else:
+                send_message(chat_id, "Сначала выберите стиль кнопкой выше или отправьте его название: официальный, весёлый для соцсетей, тёплый командный, новостной, вдохновляющий.")
+            return
         if not upload and (command in ("/image", "/findimage") or re.match(r"^(?:нарисуй|(?:сделай|создай|сгенерируй|найди|подбери)\s+(?:фото|картин\w*|изображени\w*|иллюстраци\w*))\b", text.lower())):
             if not existing:
                 send_message(chat_id, "Сначала создайте пост: /post тема публикации. Затем добавьте к нему картинку.")
@@ -1279,13 +1670,15 @@ def handle_message(message: dict):
             else:
                 send_draft(chat_id, revised, replaces=existing, photo_id=existing.get("photo_id"), photo_source=existing.get("photo_source"))
         else:
-            wants_post = bool(upload) or command == "/post" or bool(re.search(r"\b(?:напиши|подготовь|составь|сделай|создай|придумай|нужен|нужна)\b.*\b(?:пост\w*|публикаци\w*|текст\w*)\b|^(?:пост|публикация)\b", text.lower(), re.S))
+            wants_post = bool(upload) or command == "/post" or detect_mode(text) == "post" or is_post_followup(chat_id, text)
             if command == "/post":
                 text = text.partition(" ")[2].strip()
                 if not text:
                     send_message(chat_id, "Пример: /post о нашем участии в хакатоне Кибер 102")
                     return
             extra = "Пользователь приложил фото для публикации. Используй факты из его текста; не описывай содержимое фото, которое тебе не передано." if upload else ""
+            if wants_post:
+                send_message(chat_id, "🔎 Ищу проверяемые сведения в интернете и затем подготовлю информативный черновик…")
             answer = openai_text(chat_id, text, extra=extra, post=wants_post)
             if wants_post:
                 prepare_post(chat_id, answer, text, replaces=existing, upload=upload)
@@ -1305,17 +1698,58 @@ def handle_message(message: dict):
 def handle_callback(query: dict):
     data = query.get("data", "")
     chat_id = private_chat_id(query.get("message") or {}, query.get("from", {}))
-    tg("answerCallbackQuery", {"callback_query_id": query["id"]})
+    try:
+        tg("answerCallbackQuery", {"callback_query_id": query["id"]})
+    except (TelegramError, TimeoutError):
+        pass
     if not chat_id:
         return
+    if data.startswith("post_generate:"):
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return
+        _, request_id, style = parts
+        generate_post_after_style(chat_id, request_id, style)
+        return
+    if data.startswith("post_style_set:"):
+        key = data.partition(":")[2]
+        workspace = workspaces.get(chat_id)
+        if not workspace or not workspace.get("registration") or key not in POST_STYLES:
+            return
+        workspace["post_style"] = key
+        write_json(STATE_FILE, state)
+        try:
+            tg("editMessageText", {
+                "chat_id": chat_id,
+                "message_id": query["message"]["message_id"],
+                "text": post_style_message(chat_id),
+                "reply_markup": post_style_keyboard(chat_id),
+                "disable_web_page_preview": True,
+            })
+        except TelegramError:
+            send_message(chat_id, f"✅ Стиль постов изменён: {POST_STYLES[key]['label']}.")
+        return
+    if data.startswith("api_provider:"):
+        if (workspaces.get(chat_id) or {}).get("registration") and chat_id not in state.get("setup", {}):
+            select_api_provider(chat_id, data.partition(":")[2])
+        else:
+            send_message(chat_id, "Сначала завершите регистрацию или изменение профиля.")
+        return
     if data == "reset_account":
+        if not (query.get("message", {}).get("text") or "").startswith("Ваш профиль"):
+            try:
+                tg("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": query["message"]["message_id"], "reply_markup": {"inline_keyboard": []}})
+            except TelegramError:
+                pass
+            send_message(chat_id, "Кнопка сброса убрана из этого сообщения. Найти её можно только в /profile.")
+            return
         request_account_reset(chat_id)
         return
     reset_action, _, reset_token = data.partition(":")
     if reset_action in ("reset_confirm", "reset_cancel"):
         if reset_requests.get(chat_id) != reset_token:
             return
-        reset_requests.pop(chat_id)
+        reset_requests.pop(chat_id, None)
         try:
             tg("editMessageReplyMarkup", {
                 "chat_id": chat_id, "message_id": query["message"]["message_id"],
@@ -1324,13 +1758,13 @@ def handle_callback(query: dict):
         except TelegramError:
             pass
         if reset_action == "reset_cancel":
-            send_message(chat_id, "Сброс отменён.", {"inline_keyboard": account_buttons()})
+            send_message(chat_id, "Сброс отменён. Данные профиля сохранены.")
             return
         try:
             reset_account(chat_id)
         except Exception as exc:
             print(f"Account reset failed: {type(exc).__name__}")
-            send_message(chat_id, "Не удалось завершить сброс. Нажмите «Сбросить аккаунт», чтобы повторить.", {"inline_keyboard": account_buttons()})
+            send_message(chat_id, "Не удалось завершить сброс. Повторите действие в /profile.")
             return
         send_message(chat_id, "Аккаунт сброшен. Начнём регистрацию заново.")
         start_setup(chat_id, query["from"])
@@ -1378,19 +1812,11 @@ def handle_callback(query: dict):
         except SetupError as exc:
             send_message(chat_id, str(exc))
             return
-        threading.Thread(
-            target=send_message,
-            args=(chat_id, "⏳ Одобрение принято. Отправляю пост в канал и сообщу результат."),
-            daemon=True,
-        ).start()
+        send_message(chat_id, "⏳ Одобрение принято. Отправляю пост в канал и сообщу результат.")
 
 
 def start_publish_job(chat_id: str, draft_id: str, notify_user=False):
     with bot_state_lock:
-        cutoff = time.time() - 6 * 3600
-        for old_job_id, old_job in list(publish_jobs.items()):
-            if old_job.get("created_at", 0) < cutoff and old_job.get("status") in ("done", "failed"):
-                publish_jobs.pop(old_job_id, None)
         draft = state.get("drafts", {}).get(draft_id)
         workspace = workspaces.get(chat_id)
         if not workspace or not draft or draft.get("chat_id") != chat_id:
@@ -1412,7 +1838,7 @@ def start_publish_job(chat_id: str, draft_id: str, notify_user=False):
             "message": "Отправляю пост в канал.", "error": "", "notify_user": bool(notify_user),
             "created_at": time.time(),
         }
-    threading.Thread(target=run_publish_job, args=(job_id,), daemon=True).start()
+    run_publish_job(job_id)
     return job_id
 
 
@@ -1478,16 +1904,21 @@ def publish_draft(chat_id: str, draft_id: str):
         draft = state.get("drafts", {}).get(draft_id)
         if not workspace or not draft or draft.get("chat_id") != chat_id or draft.get("status") != "publishing":
             raise SetupError("Статус черновика изменился. Обновите страницу.")
-        channel_id = workspace["channel"]
-        payload = {"chat_id": channel_id}
-        if draft.get("photo_id"):
-            payload.update(photo=draft["photo_id"], caption=draft["text"])
-            buttons = source_buttons(draft.get("photo_source"))
-            if buttons:
-                payload["reply_markup"] = {"inline_keyboard": [buttons]}
-        else:
-            payload.update(text=draft["text"], disable_web_page_preview=True)
+        raw_channel = workspace["channel"]
         has_photo = bool(draft.get("photo_id"))
+        text_val = draft["text"]
+        photo_id = draft.get("photo_id")
+        photo_source = draft.get("photo_source")
+    channel_info = check_channel(raw_channel)
+    channel_id = channel_info["id"]
+    payload = {"chat_id": channel_id}
+    if has_photo:
+        payload.update(photo=photo_id, caption=text_val)
+        buttons = source_buttons(photo_source)
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": [buttons]}
+    else:
+        payload.update(text=text_val, disable_web_page_preview=True)
     try:
         sent = tg("sendPhoto" if has_photo else "sendMessage", payload)
     except Exception as exc:
@@ -1539,29 +1970,30 @@ def scheduled_job():
         except (TelegramError, TimeoutError):
             pass
     today = now.date().isoformat()
-    for chat_id, workspace in workspaces.items():
+    for chat_id, workspace in list(workspaces.items()):
+        if workspace.get("paused"):
+            continue
         if workspace.get("schedule") != now.strftime("%H:%M") or workspace.get("schedule_date") == today:
             continue
         if not ai_provider(chat_id):
             continue
-        with chatgpt_logins_lock:
-            if chat_id in chatgpt_logins:
-                continue
         workspace["schedule_date"] = today
         write_json(STATE_FILE, state)
         try:
             text = openai_text(chat_id, "Подготовь публикацию на сегодня. Выбери полезную для аудитории тему из профиля.", post=True)
-            prepare_post(chat_id, text, "Плановый пост", replaces=pending_for(chat_id))
+            if (workspace.get("registration") or {}).get("web_account"):
+                from back.miniapp_server import save_draft
+                save_draft(sys.modules[__name__], chat_id, text, "Telegram", "Плановый пост")
+            else:
+                prepare_post(chat_id, text, "Плановый пост", replaces=pending_for(chat_id))
         except SetupError as exc:
-            send_message(chat_id, str(exc))
+            if not (workspace.get("registration") or {}).get("web_account"):
+                send_message(chat_id, str(exc))
         except Exception as exc:
-            print(f"Scheduled task failed: {exc}")
-            send_message(chat_id, "Не удалось выполнить плановую задачу. Проверьте журнал бота.")
+            print(f"Scheduled task failed: {type(exc).__name__}")
 
 
 def run_bot():
-    if check_connection():
-        raise SystemExit("Отключите прежнюю webhook-интеграцию перед запуском. Настройки Telegram не изменены.")
     if MINIAPP_PORT:
         from miniapp_server import start_server
         try:
@@ -1569,8 +2001,17 @@ def run_bot():
         except (OSError, ValueError) as exc:
             print(f"Не удалось запустить Mini App: {exc}")
         else:
-            print(f"Маркетолог°: http://127.0.0.1:{miniapp.server_port}")
-    print(f"Бот запущен. Модель: {CHATGPT_MODEL}; часовой пояс: {TIMEZONE}; расписание: {SCHEDULE_TIME}")
+            print(f"Mark: http://127.0.0.1:{miniapp.server_port}")
+    webhook_active = False
+    try:
+        webhook_active = check_connection()
+    except (TelegramError, OSError):
+        print("Telegram пока недоступен; веб-студия работает, подключение будет повторено.")
+    configure_bot_commands()
+    if webhook_active:
+        print("Telegram webhook активен; веб-студия работает, polling отключён.")
+        threading.Event().wait()
+    print(f"Бот запущен. Модель: {routerai_client.model_name()}; часовой пояс: {TIMEZONE}; расписание: {SCHEDULE_TIME}")
     backoff = 2
     while True:
         try:
@@ -1595,13 +2036,13 @@ def run_bot():
                     except OSError:
                         state["offset"] = previous_offset
                         raise
-                    if "message" in update:
-                        handle_message(update["message"])
-                    elif "callback_query" in update:
-                        try:
-                            handle_callback(update["callback_query"])
-                        except Exception as exc:
-                            print(f"Callback handling failed: {exc}")
+                if "message" in update:
+                    handle_message(update["message"])
+                elif "callback_query" in update:
+                    try:
+                        handle_callback(update["callback_query"])
+                    except Exception as exc:
+                        print(f"Callback handling failed: {exc}")
             scheduled_job()
         except KeyboardInterrupt:
             print("Бот остановлен.")
@@ -1619,7 +2060,7 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     bot_id, separator, _ = BOT_TOKEN.partition(":")
-    if not separator or not bot_id.isdecimal():
+    if "--web-only" not in sys.argv and (not separator or not bot_id.isdecimal()):
         raise SystemExit("Укажите токен Telegram-бота в bot/.env.")
     if "--check" in sys.argv[1:]:
         try:
@@ -1640,9 +2081,19 @@ def main():
         except OSError:
             raise SystemExit("Этот бот уже запущен. Остановите предыдущий процесс через Ctrl+C.")
         recover_pending_state()
-        recover_abandoned_publications()
         migrate_profiles()
-        run_bot()
+        if "--web-only" in sys.argv:
+            from back.miniapp_server import start_server
+            start_server(sys.modules[__name__], int(os.getenv("MINIAPP_PORT", "3000")))
+            print("Mark: http://127.0.0.1:" + os.getenv("MINIAPP_PORT", "3000"), flush=True)
+            while True:
+                try:
+                    scheduled_job()
+                except Exception as exc:
+                    print("Scheduler:", type(exc).__name__)
+                time.sleep(15)
+        else:
+            run_bot()
 
 
 if __name__ == "__main__":

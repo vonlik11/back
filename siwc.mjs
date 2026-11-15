@@ -4,26 +4,56 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
-import { createRemoteJWKSet, jwtVerify } from "jose";
+import { createRemoteJWKSet, jwtVerify, customFetch } from "jose";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const command = process.argv[2];
 const telegramId = process.argv[3];
-if ((telegramId !== undefined && !/^[1-9][0-9]{0,15}$/.test(telegramId)) || (command === "login-telegram" && !telegramId)) {
+if ((telegramId !== undefined && !/^[1-9][0-9]{0,15}$/.test(telegramId)) || (["login-telegram", "login-telegram-new"].includes(command) && !telegramId)) {
   console.error("Укажите корректный Telegram ID.");
   process.exit(2);
 }
 const authRoot = path.join(directory, ".auth");
 const authDir = telegramId ? path.join(authRoot, "telegram", telegramId) : authRoot;
+const apiMasterFile = path.join(authRoot, "master.key");
 const credFile = path.join(authDir, "chatgpt.enc");
 const apiKeyFile = path.join(authDir, "api-key.enc");
 const providerFile = path.join(authDir, "provider");
+const providerConfigFile = path.join(authDir, "provider.json");
 const hostFile = path.join(authDir, "host.json");
 const registrationFile = path.join(authDir, "registration.json");
 const resource = "https://api.openai.com/v1";
 const issuer = "https://auth.openai.com";
 const tokenEndpoint = `${issuer}/api/accounts/oauth/token`;
-const jwks = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks.json`));
+async function oauthFetch(url, options) {
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    const error = new Error(`OpenAI HTTP ${response.status}`);
+    error.code = `HTTP_${response.status}`;
+    error.httpStatus = response.status;
+    await response.body?.cancel();
+    throw error;
+  }
+  return response;
+}
+const jwks = createRemoteJWKSet(new URL(`${issuer}/.well-known/jwks.json`), { [customFetch]: oauthFetch });
+const loginStatusFile = path.join(authDir, "login-status.json");
+function loginStatus(state, stage, error) {
+  const rawCode = error?.code || error?.cause?.code || error?.name || "UNKNOWN";
+  const code = /^[A-Za-z0-9_]{1,80}$/.test(rawCode) ? rawCode : "UNKNOWN";
+  const status = { state, stage, updated_at: new Date().toISOString() };
+  if (error) Object.assign(status, { code, http_status: error.httpStatus || null,
+    provider_code: error.providerCode || null, request_id: error.requestId || null });
+  writePrivateFile(loginStatusFile, JSON.stringify(status));
+  return status;
+}
+function callbackErrorText(stage, status) {
+  const stages = { client_validation: "проверка регистрации", token_exchange: "обмен кода на токен", permission_check: "разрешение использования плана", id_token_validation: "проверка подписи токена", credential_storage: "сохранение сессии" };
+  const message = status.http_status === 403 ? "OpenAI отклонил серверный запрос (HTTP 403). Проверьте доступ сервера к OpenAI; повторное открытие старой ссылки не поможет."
+    : stage === "permission_check" ? "Не получено разрешение на использование плана ChatGPT."
+    : "Подключение не завершено. В Mark сохранён безопасный диагностический код.";
+  return `${message}<br>Этап: ${stages[stage] || "подключение"}. Код: ${status.provider_code || status.code}.${status.request_id ? ` Request ID: ${status.request_id}.` : ""}`;
+}
 
 function stableHostId() {
   fs.mkdirSync(authDir, { recursive: true });
@@ -59,9 +89,15 @@ function windowsDpapi(operation, data) {
 function protect(value) {
   const b64 = Buffer.from(value, "utf8").toString("base64");
   if (process.platform === "win32") {
-    return JSON.stringify({ version: 1, platform: "win32-dpapi", data: windowsDpapi("Protect", b64) });
+    try { return JSON.stringify({ version: 1, platform: "win32-dpapi", data: windowsDpapi("Protect", b64) }); }
+    catch {}
   }
-  if (process.platform === "linux" || process.platform === "darwin") return JSON.stringify({ version: 1, platform: "file-permissions", data: b64 });
+  if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", localMasterKey(), iv);
+    const encrypted = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+    return JSON.stringify({ version: 2, platform: "local-aes-256-gcm", iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: encrypted.toString("base64") });
+  }
   throw new Error("Для этой операционной системы нет защищённого хранилища токена.");
 }
 
@@ -70,8 +106,27 @@ function unprotect(envelope) {
   if (parsed.platform === "win32-dpapi" && process.platform === "win32") {
     return Buffer.from(windowsDpapi("Unprotect", parsed.data), "base64").toString("utf8");
   }
+  if (parsed.platform === "local-aes-256-gcm") {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", localMasterKey(), Buffer.from(parsed.iv, "base64"));
+    decipher.setAuthTag(Buffer.from(parsed.tag, "base64"));
+    return Buffer.concat([decipher.update(Buffer.from(parsed.data, "base64")), decipher.final()]).toString("utf8");
+  }
   if (parsed.platform === "file-permissions" && process.platform !== "win32") return Buffer.from(parsed.data, "base64").toString("utf8");
   throw new Error("Хранилище ChatGPT создано на другой платформе. Не переносите этот файл; выполните вход заново.");
+}
+
+function localMasterKey() {
+  fs.mkdirSync(authRoot, { recursive: true });
+  try {
+    const fd = fs.openSync(apiMasterFile, "wx", 0o600);
+    try { fs.writeSync(fd, crypto.randomBytes(32)); }
+    finally { fs.closeSync(fd); }
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  const key = fs.readFileSync(apiMasterFile);
+  if (key.length !== 32) throw new Error("Повреждён локальный ключ хранилища.");
+  return key;
 }
 
 function saveCredentials(credentials) {
@@ -79,7 +134,7 @@ function saveCredentials(credentials) {
 }
 
 function writePrivateFile(file, contents) {
-  fs.mkdirSync(authDir, { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${crypto.randomUUID()}.tmp`;
   fs.writeFileSync(tmp, contents, { mode: 0o600 });
   try {
@@ -104,27 +159,27 @@ async function verifyIdToken(idToken, clientId, nonce) {
 
 async function postForm(data) {
   const response = await fetch(tokenEndpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(data), signal: AbortSignal.timeout(30_000) });
-  const body = await response.json().catch(() => ({}));
+  const rawBody = await response.text();
+  let body = null;
+  try { body = JSON.parse(rawBody); } catch {}
   if (!response.ok) {
-    if (body.error === "invalid_grant") throw new Error("Token endpoint: invalid_grant. Код истёк, уже использован или не совпали параметры OAuth. Сохранённый client_id оставлен для нового входа; запустите `npm run login` ещё раз и используйте только новую ссылку.");
-    throw new Error(`Token endpoint: ${body.error_description || body.error || response.status}`);
+    const error = new Error(`OpenAI HTTP ${response.status}`);
+    error.httpStatus = response.status;
+    const providerCode = body?.error?.code || body?.error || body?.code || body?.error_code;
+    error.providerCode = typeof providerCode === "string" && /^[A-Za-z0-9_.-]{1,100}$/.test(providerCode) ? providerCode : `HTTP_${response.status}`;
+    const requestId = response.headers.get("x-request-id") || response.headers.get("openai-request-id");
+    error.requestId = requestId && /^[A-Za-z0-9_.:-]{1,120}$/.test(requestId) ? requestId : "";
+    throw error;
   }
+  if (!body) { const error = new Error("OpenAI returned invalid JSON"); error.code = "INVALID_JSON"; throw error; }
   return body;
-}
-
-function loginFailureCode(error) {
-  const message = String(error?.message || "");
-  if (/invalid_grant/i.test(message)) return "invalid_grant";
-  if (/access_denied/i.test(message)) return "access_denied";
-  if (/ChatGPT-план не разрешён|не разрешает использование плана/i.test(message)) return "permission_missing";
-  if (/Windows DPAPI|защищённого хранилища|защитить сессию/i.test(message)) return "secure_storage";
-  if (/client_id|регистрац|registration/i.test(message)) return "registration";
-  if (/fetch failed|network|ECONN|timeout|aborted/i.test(message)) return "network";
-  return "oauth_failed";
 }
 
 async function login(forceNewRegistration = false, telegram = false) {
   if (forceNewRegistration && fs.existsSync(credFile)) throw new Error("Уже есть подключённый ChatGPT-аккаунт. Сначала используйте обычный `npm run login`, чтобы не перезаписать его.");
+  if (forceNewRegistration && fs.existsSync(registrationFile)) {
+    writePrivateFile(path.join(authDir, `registration-backup-${crypto.randomUUID()}.json`), fs.readFileSync(registrationFile, "utf8"));
+  }
   if (!telegram && fs.existsSync(credFile)) console.log("Существующее подключение будет заменено после успешной повторной авторизации.");
   const state = crypto.randomBytes(32).toString("base64url");
   const nonce = crypto.randomBytes(32).toString("base64url");
@@ -136,13 +191,7 @@ async function login(forceNewRegistration = false, telegram = false) {
   const clientId = existing?.clientId || pendingRegistration?.clientId || "dynamic_agent_client";
   let callback;
   let consumed = false;
-  const finishCallback = (res, status, body, headers = {}) => {
-    res.writeHead(status, { "content-type": "text/html; charset=utf-8", ...headers });
-    res.end(body, () => {
-      server.close();
-      server.closeAllConnections?.();
-    });
-  };
+  loginStatus("pending", "browser_authorization");
   const server = http.createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -150,43 +199,37 @@ async function login(forceNewRegistration = false, telegram = false) {
     if (req.method !== "GET" || url.pathname !== "/auth/callback") { res.writeHead(404).end("Not found"); return; }
     if (consumed || url.searchParams.get("state") !== state) { res.writeHead(400).end("State validation failed"); return; }
     consumed = true;
-    if (url.searchParams.get("error")) {
-      const error = url.searchParams.get("error");
-      process.exitCode = 1;
-      const failure = error === "access_denied" ? "access_denied" : "oauth_failed";
-      finishCallback(res, 400, `<meta charset='utf-8'><h2>Вход не завершён</h2><p>Вернитесь в Telegram. Там появится причина и кнопка для повторного подключения.</p>`, { "x-chatgpt-login-error": failure });
-      if (telegram) console.error(`oauth_error:${failure}`);
-      return;
-    }
+    if (url.searchParams.get("error")) { res.writeHead(400, { "content-type": "text/html; charset=utf-8" }).end("<h2>Вход не завершён. Закройте вкладку и повторите подключение.</h2>"); process.exitCode = 1; server.close(); return; }
     const code = url.searchParams.get("code");
     const returnedClientId = url.searchParams.get("client_id") || pendingRegistration?.clientId || existing?.clientId;
-    if (!code || !returnedClientId || returnedClientId === "dynamic_agent_client") {
-      process.exitCode = 1;
-      finishCallback(res, 400, "OpenAI не вернул данные для подключения.", { "x-chatgpt-login-error": "registration" });
-      if (telegram) console.error("oauth_error:registration");
-      return;
-    }
+    if (!code || !returnedClientId || returnedClientId === "dynamic_agent_client") { res.writeHead(400).end("OpenAI не вернул данные для подключения."); process.exitCode = 1; server.close(); return; }
+    let stage = "client_validation";
     try {
       if (clientId !== "dynamic_agent_client" && returnedClientId !== clientId) throw new Error("OpenAI вернул другой client_id, чем сохранённая регистрация.");
       fs.mkdirSync(authDir, { recursive: true });
       fs.writeFileSync(registrationFile, JSON.stringify({ clientId: returnedClientId, hostId }, null, 2), { mode: 0o600 });
+      stage = "token_exchange";
       const tokens = await postForm({ grant_type: "authorization_code", client_id: returnedClientId, code, code_verifier: verifier, redirect_uri: callback, resource });
+      stage = "permission_check";
       const scopes = String(tokens.scope || "").split(/\s+/).filter(Boolean);
       if (!scopes.includes("chatgpt.tokens.use.direct")) throw new Error("ChatGPT-план не разрешён. В браузере нужно согласиться на использование плана.");
+      stage = "id_token_validation";
       const identity = await verifyIdToken(tokens.id_token, returnedClientId, nonce);
+      if (existing && identity.sub !== existing.subject) throw new Error("Аккаунт изменился. Отключите прежний аккаунт перед сменой.");
       const credentials = { clientId: returnedClientId, hostId, subject: identity.sub, email: identity.email || "", idToken: tokens.id_token, accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: Date.now() + Number(tokens.expires_in || 3600) * 1000, scopes };
+      stage = "credential_storage";
       saveCredentials(credentials);
       if (telegram) writePrivateFile(providerFile, "chatgpt");
       fs.rmSync(registrationFile, { force: true });
-      finishCallback(res, 200, "<meta charset='utf-8'><h2>ChatGPT подключён ✅</h2><p>Можно закрыть эту вкладку и вернуться в Telegram.</p>");
+      loginStatus("success", "complete");
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end("<meta charset='utf-8'><h2>ChatGPT подключён ✅</h2><p>Можно закрыть эту вкладку и вернуться в Telegram.</p>");
       if (!telegram) console.log("ChatGPT подключён. Разрешение на использование плана получено.");
     } catch (error) {
-      const failure = loginFailureCode(error);
-      finishCallback(res, 400, "<meta charset='utf-8'><h2>Не удалось завершить подключение</h2><p>Вернитесь в Telegram. Там появится причина и кнопка для повторного подключения.</p>", { "x-chatgpt-login-error": failure });
-      if (telegram) console.error(`oauth_error:${failure}`);
-      else console.error(error.message);
+      const status = loginStatus("error", stage, error);
+      res.writeHead(400, { "content-type": "text/html; charset=utf-8" }).end(`<meta charset='utf-8'><script>history.replaceState(null,'','/auth/callback')</script><h2>Не удалось завершить подключение</h2><p>${callbackErrorText(stage, status)}</p><p>Вернитесь в Mark.</p>`);
+      if (!telegram) console.error(JSON.stringify(status));
       process.exitCode = 1;
-    }
+    } finally { server.close(); }
   });
   await new Promise((resolve, reject) => server.once("error", reject).listen(telegram ? 0 : 1455, "127.0.0.1", resolve));
   callback = `http://127.0.0.1:${server.address().port}/auth/callback`;
@@ -195,10 +238,9 @@ async function login(forceNewRegistration = false, telegram = false) {
     if (consumed) return;
     process.exitCode = 1;
     server.close();
-    server.closeAllConnections?.();
   }, 10 * 60 * 1000);
   const params = new URLSearchParams({ client_id: clientId, ext_agent_host_id: hostId, response_type: "code", redirect_uri: callback, scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct", resource, state, nonce, code_challenge_method: "S256", code_challenge: challenge });
-  if (clientId === "dynamic_agent_client") params.set("agent_name_hint", "AI-маркетолог");
+  if (clientId === "dynamic_agent_client") params.set("agent_name_hint", "Mark");
   else if (!telegram && existing?.idToken) params.set("id_token_hint", existing.idToken);
   else if (!telegram && existing?.email) params.set("login_hint", existing.email);
   const authUrl = `${issuer}/api/accounts/authorize?${params}`;
@@ -232,27 +274,32 @@ async function getAccessToken() {
 
 const chatgptModel = process.env.CHATGPT_MODEL || "gpt-6.1-sol";
 const apiModel = process.env.OPENAI_API_MODEL || "gpt-5.4-mini";
-const requestedImageModel = process.env.OPENAI_IMAGE_MODEL || "gpt-image-2.5-flare";
-const imageModel = ["gpt-image-1", "gpt-image-1.5"].includes(requestedImageModel) ? "gpt-image-2.5-flare" : requestedImageModel;
 
-async function connectApiKey(apiKey) {
-  if (!telegramId || typeof apiKey !== "string" || !/^sk-[A-Za-z0-9_-]{16,500}$/.test(apiKey) || apiKey.startsWith("sk-admin-")) {
+async function connectApiKey(apiKey, providerConfig = {}) {
+  if (!telegramId || typeof apiKey !== "string" || apiKey.length < 12 || apiKey.length > 500 || /[\s\r\n]/.test(apiKey)) {
     throw new Error("invalid_key");
   }
-  const response = await fetch(`https://api.openai.com/v1/models/${encodeURIComponent(apiModel)}`, {
-    headers: { authorization: `Bearer ${apiKey}` },
-    signal: AbortSignal.timeout(20_000),
-    redirect: "error",
+  if (!providerConfig || !["openai", "routerai", "openrouter", "custom"].includes(providerConfig.provider)
+      || typeof providerConfig.base_url !== "string" || typeof providerConfig.model !== "string") throw new Error("invalid_key");
+  const endpoint = new URL(providerConfig.base_url);
+  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) throw new Error("invalid_key");
+  const check = await fetch(`${endpoint.href.replace(/\/$/, "")}/chat/completions`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: providerConfig.model, messages: [{ role: "user", content: "Reply OK" }], stream: false }),
+    signal: AbortSignal.timeout(45000), redirect: "error",
   });
-  await response.body?.cancel();
-  if (!response.ok) throw new Error(`api_http_${response.status}`);
+  if (!check.ok) { await check.body?.cancel(); throw new Error(`api_http_${check.status}`); }
+  const checked = await check.json();
+  if (!checked.choices?.[0]?.message?.content) throw new Error("api_unavailable");
   writePrivateFile(apiKeyFile, protect(apiKey));
   writePrivateFile(providerFile, "api");
+  writePrivateFile(providerConfigFile, JSON.stringify(providerConfig));
 }
 
 async function infer(payload, useApiKey = false) {
   const token = useApiKey
-    ? unprotect(fs.readFileSync(apiKeyFile, "utf8"))
+    ? (fs.existsSync(apiKeyFile) ? unprotect(fs.readFileSync(apiKeyFile, "utf8")) : (process.env.OPENAI_API_KEY || ""))
     : (await getAccessToken()).accessToken;
   const input = [];
   for (const item of payload.history || []) input.push({ role: item.role === "assistant" ? "assistant" : "user", content: item.text });
@@ -284,13 +331,15 @@ async function infer(payload, useApiKey = false) {
 }
 
 async function generateImageWithApiKey(payload) {
-  if (!telegramId || !fs.existsSync(apiKeyFile)) throw new Error("api_unavailable");
-  const apiKey = unprotect(fs.readFileSync(apiKeyFile, "utf8"));
+  const apiKey = fs.existsSync(apiKeyFile)
+    ? unprotect(fs.readFileSync(apiKeyFile, "utf8"))
+    : (process.env.IMAGE_API_KEY || process.env.OPENAI_API_KEY || "");
+  if (!telegramId || !apiKey) throw new Error("api_unavailable");
   const response = await fetch("https://api.openai.com/v1/images/generations", {
     method: "POST",
     headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
     body: JSON.stringify({
-      model: imageModel,
+      model: process.env.OPENAI_IMAGE_MODEL || "gpt-image-2.5-flare",
       prompt: payload.prompt,
       size: "1024x1024",
       quality: "medium",
@@ -310,18 +359,31 @@ async function generateImageWithApiKey(payload) {
   process.stdout.write(JSON.stringify({ image }));
 }
 
-if (command === "login") await login();
+if (command === "read-api-key") {
+  if (!telegramId || !fs.existsSync(apiKeyFile)) throw new Error("api_unavailable");
+  process.stdout.write(unprotect(fs.readFileSync(apiKeyFile, "utf8")));
+}
+else if (command === "save-image-key" || command === "read-image-key") {
+  if (!telegramId) throw new Error("missing_account");
+  const file = path.join(authDir, "speshu.enc");
+  if (command === "save-image-key") {
+    let input = ""; for await (const chunk of process.stdin) input += chunk;
+    writePrivateFile(file, protect(JSON.parse(input).apiKey));
+  } else { process.stdout.write(unprotect(fs.readFileSync(file, "utf8"))); }
+}
+else if (command === "login") await login();
 else if (command === "login-new") await login(true);
 else if (command === "login-telegram") await login(false, true);
+else if (command === "login-telegram-new") await login(true, true);
 else if (command === "status") {
   try { const c = loadCredentials(); console.log(JSON.stringify({ connected: Boolean(c.accessToken && c.scopes.includes("chatgpt.tokens.use.direct") && (c.expiresAt > Date.now() + 60_000 || c.refreshToken)), email: c.email })); }
   catch { console.log(JSON.stringify({ connected: false })); }
-} else if (["infer", "infer-api", "connect-api", "image-api"].includes(command)) {
+} else if (["infer", "infer-chatgpt", "infer-api", "connect-api", "image-api"].includes(command)) {
   let input = ""; for await (const chunk of process.stdin) input += chunk;
   try {
     if (command !== "infer" && !telegramId) throw new Error("missing_account");
     const payload = JSON.parse(input);
-    if (command === "connect-api") await connectApiKey(payload.apiKey);
+    if (command === "connect-api") await connectApiKey(payload.apiKey, payload.provider);
     else if (command === "image-api") await generateImageWithApiKey(payload);
     else await infer(payload, command === "infer-api");
   } catch (error) {

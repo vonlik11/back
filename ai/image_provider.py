@@ -41,7 +41,7 @@ def image_model() -> str:
 
 def configured(user_id=None) -> bool:
     provider = api_credentials.provider_config(user_id).get("provider") if user_id and api_credentials.has_api_key(user_id) else None
-    return bool(get_configured_api_key()) or provider in ("openai", "routerai")
+    return bool(get_configured_api_key()) or provider == "routerai"
 
 
 def _valid_image_bytes(image: bytes) -> bool:
@@ -89,35 +89,14 @@ def _extract_image_from_response(result: dict) -> bytes:
 def generate_image(prompt: str, user_id) -> bytes:
     from ai.progress import report
     config = api_credentials.provider_config(user_id) if user_id and api_credentials.has_api_key(user_id) else {}
-    personal_key = api_credentials.get_api_key(user_id) if config else ""
-    if personal_key and config.get("provider") == "openai":
-        report("image_connect", "Подключаюсь к вашему OpenAI API…")
-        try:
-            result = api_credentials.run_helper("image-api", user_id, {
-                "prompt": prompt,
-                "safetyIdentifier": hashlib.sha256(str(user_id).encode("utf-8")).hexdigest(),
-            }, 190)
-            image = base64.b64decode(result.get("image", ""), validate=True)
-        except (RuntimeError, ValueError, binascii.Error) as exc:
-            reason = str(exc)
-            if reason.startswith("image_http_401"):
-                raise ImageError("OpenAI API отклонил ключ. Переподключите его через /api.") from None
-            if reason.startswith("image_http_402") or reason.startswith("image_http_429"):
-                raise ImageError("OpenAI API ограничил генерацию. Проверьте баланс и лимиты проекта.") from None
-            if reason.startswith("image_http_403") or reason.startswith("image_http_404"):
-                raise ImageError("У ключа нет доступа к модели изображений. Проверьте настройки API-проекта.") from None
-            raise ImageError("Не удалось создать изображение через ваш OpenAI API. Проверьте доступ к модели и попробуйте позже.") from None
-        report("image_download", "Картинка готова — обрабатываю результат…")
-        return telegram_image(image)
-    if personal_key and config.get("provider") not in ("routerai", "openai") and not get_configured_api_key():
-        raise ImageError("Текстовый API подключён. Генерация изображений поддерживается для OpenAI и RouterAI; задайте общий ключ изображений или подключите один из них.")
-    key = personal_key if config.get("provider") == "routerai" else get_configured_api_key()
+    personal_key = api_credentials.get_api_key(user_id) if config.get("provider") == "routerai" else ""
+    key = personal_key or get_configured_api_key()
     if not key:
-        raise ImageError("Подключите личный OpenAI API командой /api или попросите администратора настроить общий ключ RouterAI.")
+        raise ImageError("Для генерации Flux 3 Image нужен ключ RouterAI с доступом к модели black-forest-labs/flux-3-image.")
     aspect_ratio = os.getenv("ROUTERAI_IMAGE_ASPECT_RATIO", "1:1").strip()
     if aspect_ratio not in ("1:1", "4:3", "3:4", "16:9", "9:16", "auto"):
         raise ImageError("Неподдерживаемое соотношение сторон ROUTERAI_IMAGE_ASPECT_RATIO.")
-    report("image_connect", "Подключаюсь к Recraft через RouterAI…")
+    report("image_connect", "Подключаюсь к Flux 3 Image через RouterAI…")
     payload = {"model": image_model(), "prompt": prompt, "n": 1, "aspect_ratio": aspect_ratio}
     request = urllib.request.Request(
         "https://routerai.ru/api/v1/images",
@@ -125,7 +104,7 @@ def generate_image(prompt: str, user_id) -> bytes:
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, method="POST",
     )
     try:
-        report("image", "Recraft генерирует картинку…")
+        report("image", "Flux 3 Image создаёт картинку…")
         # No retries: retrying a paid generation can create duplicate charges.
         with urllib.request.urlopen(request, timeout=180) as response:
             raw = response.read(16 * 1024 * 1024 + 1)
