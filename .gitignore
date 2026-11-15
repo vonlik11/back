@@ -9,3 +9,4 @@ __pycache__/
 .auth/
 node_modules/
 .test-*/
+.idea/

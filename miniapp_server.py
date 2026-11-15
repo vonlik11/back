@@ -228,11 +228,14 @@ def start_server(bot, port):
 
         def do_GET(self):
             path = urlsplit(self.path).path
-            static = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"), "/styles.css": ("styles.css", "text/css")}
+            static = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"), "/styles.css": ("styles.css", "text/css"), "/logo.png": ("logo.png", "image/png")}
             try:
                 if path in static:
                     name, media_type = static[path]
-                    self.reply(200, (assets / name).read_bytes(), f"{media_type}; charset=utf-8")
+                    if not (assets / name).is_file():
+                        raise RequestError(404, "Страница не найдена.")
+                    charset = "" if media_type.startswith("image/") else "; charset=utf-8"
+                    self.reply(200, (assets / name).read_bytes(), f"{media_type}{charset}")
                     return
                 if path == "/api/config":
                     self.json_reply(200, {"bot": bot.BOT_USERNAME})

@@ -1,0 +1,11 @@
+warning: in the working copy of '.env.example', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git a/.env.example b/.env.example[m
+[1mindex b3a36fc..1a58925 100644[m
+[1m--- a/.env.example[m
+[1m+++ b/.env.example[m
+[36m@@ -1,4 +1,4 @@[m
+[31m-TELEGRAM_BOT_TOKEN=[m
+[32m+[m[32mTELEGRAM_BOT_TOKEN=9090836220:AAHZjnGjPmBYJtIdUvWAY9ZzUcPSG1hLE_A[m
+ MINIAPP_PORT=3000[m
+ MINIAPP_URL=[m
+ [m

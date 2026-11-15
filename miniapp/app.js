@@ -16,6 +16,10 @@ let botName = '';
 let currentId = null;
 let busy = false;
 let timer;
+let lastSync = null;
+const syncTime = () => lastSync ? lastSync.toLocaleTimeString('ru-RU', {hour: '2-digit', minute: '2-digit'}) : '—';
+const motionOff = () => { try { return localStorage.getItem('mark_motion') === 'off'; } catch { return false; } };
+const applyMotion = () => document.body.classList.toggle('no-motion', motionOff());
 
 tg?.ready();
 tg?.expand();
@@ -33,6 +37,7 @@ async function api(path, data) {
     error.status = response.status;
     throw error;
   }
+  lastSync = new Date();
   return result;
 }
 
@@ -146,11 +151,46 @@ const views = {
       <div class="section-head"><h2>Последние публикации</h2></div>
       ${posts.length ? posts.map(postCard).join('') : card('<p class="muted">Данные появятся после первой публикации.</p>')}`;
   },
-  profile: () => heading('Профиль') + card(`<strong>${esc(dashboard.name)}</strong><p>${esc(dashboard.email)}</p><p>Канал ${esc(dashboard.channel)}</p>
-    <p>ИИ · ${provider()}</p>${button('Подключение ИИ', 'connect')}${botLink('Открыть бота')}${button('Выйти', 'logout')}`) +
-    card(`<form class="stack" data-form="profile"><strong>Компания</strong><div class="input-group"><input name="company" aria-label="Название компании" maxlength="150" required value="${esc(dashboard.company)}">
-    <textarea name="description" aria-label="Описание компании" maxlength="2000">${esc(dashboard.description)}</textarea></div>${submit('Сохранить профиль')}</form>`)
+  profile() {
+    const connected = Boolean(dashboard.provider);
+    const initial = esc((dashboard.name || '?').trim().slice(0, 1).toUpperCase());
+    const companyInitial = esc((dashboard.company || '?').trim().slice(0, 1).toUpperCase());
+    const about = (dashboard.description || '').trim();
+    const short = about.length > 70 ? about.slice(0, 70) + '…' : about;
+    const ic = name => `<span class="srow-ic">${icon(name)}</span>`;
+    return heading('Профиль') + `<div class="profile-head"><span class="avatar">${initial}</span><div><strong>${esc(dashboard.name)}</strong><span class="mail">${esc(dashboard.email)}</span></div></div>
+      <div class="set-label">Аккаунт</div>
+      <div class="set-list">
+        <div class="srow">${ic('user')}<span class="srow-main"><span class="srow-title">Личные данные</span><span class="srow-sub">Вход: Email</span></span></div>
+        <button type="button" class="srow" data-action="refresh-analytics">${ic('cloud')}<span class="srow-main"><span class="srow-title">Синхронизация с ботом</span><span class="srow-sub">Профиль, черновики и аналитика общие с Telegram-ботом · обновлено <span id="sync-time">${syncTime()}</span></span></span><span class="srow-val">Обновить</span></button>
+        <button type="button" class="srow" data-action="app-settings">${ic('sliders-horizontal')}<span class="srow-main"><span class="srow-title">Настройки приложения</span><span class="srow-sub">Анимация и вид интерфейса</span></span>${icon('chevron-right')}</button>
+        <div class="srow">${ic('bell')}<span class="srow-main"><span class="srow-title">Согласование в Telegram</span><span class="srow-sub">Черновики приходят в чат бота, публикация только после одобрения</span></span><span class="srow-val ok">Включено</span></div>
+      </div>
+      <div class="set-label">ИИ-движок</div>
+      <div class="set-list"><button type="button" class="srow" data-action="connect">${ic('sparkles')}<span class="srow-main"><span class="srow-title">${connected ? provider() : 'ChatGPT / OpenAI API'}</span><span class="srow-sub">${connected ? 'Подключено' : 'Не подключено'}</span></span><span class="srow-val">${connected ? 'Изменить' : 'Подключить'}</span>${icon('chevron-right')}</button></div>
+      <p class="set-note">Возможности: текст, поиск свободных фото, генерация изображений через OpenAI API.</p>
+      <div class="set-label">Компании</div>
+      <div class="set-list"><div class="srow"><span class="srow-ic dark">${companyInitial}</span><span class="srow-main"><span class="srow-title">${esc(dashboard.company)}</span><span class="srow-sub">${esc(short)}${short ? ' · ' : ''}${esc(dashboard.channel)}</span></span>${icon('check')}</div></div>
+      ${card(`<form class="stack" data-form="profile"><strong>Редактировать компанию</strong><div class="input-group"><input name="company" aria-label="Название компании" maxlength="150" required value="${esc(dashboard.company)}">
+      <textarea name="description" aria-label="Описание компании" maxlength="2000">${esc(dashboard.description)}</textarea></div>${submit('Сохранить профиль')}</form>`)}
+      <div class="set-list mt">${botLink('Открыть бота') ? `<a class="srow" href="https://t.me/${esc(botName)}" target="_blank" rel="noopener">${ic('send')}<span class="srow-main"><span class="srow-title">Открыть бота в Telegram</span></span>${icon('chevron-right')}</a>` : ''}
+        <button type="button" class="srow danger" data-action="logout">${ic('log-out')}<span class="srow-main"><span class="srow-title">Выйти</span></span></button></div>`;
+  }
 };
+
+function renderSide() {
+  const companies = $('#side-companies');
+  const user = $('#side-user');
+  if (!companies || !user) return;
+  if (!dashboard) {
+    companies.innerHTML = '';
+    user.innerHTML = '';
+    return;
+  }
+  const initial = text => esc((text || '?').trim().slice(0, 1).toUpperCase());
+  companies.innerHTML = `<button type="button" class="side-co on" data-action="tab" data-tab="home"><span class="co-ic">${initial(dashboard.company)}</span><span class="co-name">${esc(dashboard.company)}</span><span class="dot ${dashboard.provider ? '' : 'off'}"></span></button>`;
+  user.innerHTML = `<span class="su-av">${initial(dashboard.name)}</span><span class="su-main"><strong>${esc(dashboard.name)}</strong><span>Личный кабинет</span></span>${icon('ellipsis')}`;
+}
 
 function render() {
   $('#screen-auth').classList.toggle('hidden', Boolean(dashboard));
@@ -159,7 +199,9 @@ function render() {
     $('#view').dataset.tab = activeTab;
     $('#view').innerHTML = views[activeTab]();
     document.querySelectorAll('.tab').forEach(tab => tab.classList.toggle('on', tab.dataset.tab === activeTab));
+    renderSide();
   } else {
+    renderSide();
     $('#screen-auth').innerHTML = auth();
   }
   window.lucide?.createIcons();
@@ -270,13 +312,17 @@ async function act(work, control, loading = 'Обрабатываю…') {
 let analyticsRequest = false;
 
 setInterval(async () => {
-  if (!dashboard || activeTab !== 'analytics' || busy || analyticsRequest || document.hidden) return;
+  if (!dashboard || busy || analyticsRequest || document.hidden) return;
+  if (!$('#sheet-layer').classList.contains('hidden')) return;
+  if (document.activeElement?.matches?.('input, textarea')) return;
   const previous = dashboard;
   analyticsRequest = true;
   try {
     const next = await api('/dashboard');
-    if (dashboard !== previous || activeTab !== 'analytics' || busy) return;
-    if (JSON.stringify(previous.analytics) === JSON.stringify(next.analytics)) return;
+    if (dashboard !== previous || busy) return;
+    const stamp = $('#sync-time');
+    if (stamp) stamp.textContent = syncTime();
+    if (JSON.stringify(previous) === JSON.stringify(next)) return;
     dashboard = next;
     const view = $('#view');
     const scroll = view.scrollTop;
@@ -296,6 +342,11 @@ document.addEventListener('click', event => {
   if (busy) return;
   if (action === 'telegram-login') return act(() => update('/login', {init_data: tg.initData}), control);
   if (!dashboard) return;
+  if (action === 'new-company') return sheet('Новая компания', `<div class="stack">
+    <p class="muted small">Сейчас один аккаунт ведёт одну компанию и один Telegram-канал. Чтобы сменить компанию или канал, выполните в боте команду /setup: сайт сразу покажет новые данные.</p>
+    <p class="muted small">Несколько компаний на одном аккаунте потребуют отдельного хранилища в боте; пока это не включено.</p>
+    ${botLink('Открыть бота', '?start=register')}</div>`);
+  if (action === 'app-settings') return sheet('Настройки приложения', `<div class="stack"><label class="row"><span class="row-main"><span class="row-title">Анимация интерфейса</span><span class="row-sub">Переходы и появление элементов</span></span><span class="switch"><input type="checkbox" data-pref="motion" ${motionOff() ? '' : 'checked'}><span></span></span></label></div>`);
   if (action === 'refresh-analytics') return act(async () => {
     dashboard = await api('/dashboard');
     render();
@@ -334,6 +385,12 @@ document.addEventListener('click', event => {
   }
 });
 
+document.addEventListener('change', event => {
+  if (event.target.dataset?.pref !== 'motion') return;
+  try { localStorage.setItem('mark_motion', event.target.checked ? 'on' : 'off'); } catch {}
+  applyMotion();
+});
+
 document.addEventListener('submit', event => {
   const form = event.target;
   const action = form.dataset.form;
@@ -366,6 +423,7 @@ document.addEventListener('submit', event => {
   }, event.submitter, loading);
 });
 
+applyMotion();
 render();
 Promise.allSettled([api('/config'), api('/dashboard')]).then(([config, session]) => {
   if (config.status === 'fulfilled') botName = config.value.bot;
